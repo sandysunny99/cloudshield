@@ -10,12 +10,22 @@ services:
       - key: PYTHON_VERSION
         value: 3.11.0
       - key: AGENT_KEYS
-        value: default-agent-key-123
+        sync: false   # set in the Render dashboard; never commit the key
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CLOUDSHIELD_ADMIN_PASSWORD_HASH
+        sync: false
+      - key: CLOUDSHIELD_ANALYST_PASSWORD_HASH
+        sync: false
+      - key: AUTO_BLOCK_MODE
+        value: dry_run
+      - key: REMEDIATION_KILL_SWITCH
+        value: "off"
       - key: ALLOWED_ORIGINS
         value: https://cloudshield-vtah.vercel.app,http://localhost:5173
       - key: CF_API_TOKEN
-        value: your-cloudflare-api-token
+        sync: false
       - key: CF_ZONE_ID
-        value: your-cloudflare-zone-id
+        sync: false
       - key: CF_ACCOUNT_ID
-        value: your-cloudflare-account-id
+        sync: false

@@ -33,16 +33,12 @@ CACHE_TTL = 900  # 15 minutes
 
 
 def _is_private_ip(ip: str) -> bool:
-    """Skip lookups for RFC1918 / loopback addresses."""
-    return (
-        ip.startswith("10.") or
-        ip.startswith("172.16.") or ip.startswith("172.17.") or
-        ip.startswith("172.18.") or ip.startswith("172.19.") or
-        ip.startswith("172.2") or ip.startswith("172.3") or
-        ip.startswith("192.168.") or
-        ip.startswith("127.") or
-        ip == "0.0.0.0" or ip == "::1"
-    )
+    """Skip lookups for non-public addresses (and anything that is not an IP)."""
+    import ipaddress
+    try:
+        return not ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return True
 
 
 def _get_cached(key: str):

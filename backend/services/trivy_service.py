@@ -207,24 +207,29 @@ def _scan_via_osv_fallback(image_name: str, started_at: str) -> dict:
     # Sort by severity
     sev_order = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
     vulns.sort(key=lambda v: sev_order.get(v["severity"], 0), reverse=True)
+    for v in vulns:
+        v["version_matched"] = False
+        v["confidence"] = "low"
 
+    # C-03: this fallback queries OSV by package *name* only. It cannot read
+    # the image's installed package versions, so these advisories are NOT
+    # findings for this image. They are returned separately and never counted
+    # as vulnerabilities or fed into risk scoring.
     return {
         "status": "completed",
         "scan_target": image_name,
         "scanned_at": started_at,
-        "engine": "osv.dev" if vulns else "fallback",
+        "engine": "osv-name-only",
         "artifact_name": image_name,
         "artifact_type": "container_image",
-        "vulnerabilities": vulns[:200],
-        "summary": {
-            "total": sum(sev_counts.values()),
-            "critical": sev_counts.get("CRITICAL", 0),
-            "high": sev_counts.get("HIGH", 0),
-            "medium": sev_counts.get("MEDIUM", 0),
-            "low": sev_counts.get("LOW", 0),
-            "unknown": sev_counts.get("UNKNOWN", 0),
-        },
-        "message": f"Scan complete via OSV.dev. {sum(sev_counts.values())} vulnerabilities found."
+        "vulnerabilities": [],
+        "unverified_advisories": vulns[:200],
+        "coverage": {"version_matched": False,
+                     "reason": "Trivy is not available, so installed package versions were not read."},
+        "summary": {"total": 0, "critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0,
+                    "unverified_advisories": len(vulns)},
+        "message": (f"Image not scanned: Trivy is unavailable. {len(vulns)} advisories exist for the "
+                    f"'{pkg}' package name on OSV.dev, but none were matched to this image's versions."),
     }
 
 

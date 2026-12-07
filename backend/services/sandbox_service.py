@@ -30,12 +30,19 @@ except Exception:
     logger.warning("Redis unavailable — sandbox concurrency limiting disabled")
 
 
+MAX_TARGET_LEN = 2048
+
+
 def detonate_target(target: str, timeout: int = 15) -> dict:
     """
     Sandbox detonation. Falls back to a rich simulation if Docker is absent
     (e.g. Render free-tier). Returns instantly — no blocking sleep.
     """
     job_id = str(uuid.uuid4())[:8]
+    if not isinstance(target, str) or not target or len(target) > MAX_TARGET_LEN \
+            or any(ord(c) < 32 for c in target):
+        return {"job_id": job_id, "status": "error",
+                "message": "Target must be a single-line URL, IP or hash under 2048 characters."}
     logger.info(f"Sandbox detonation requested for {target} (JobID: {job_id})")
 
     # Optional Redis concurrency limiter
@@ -60,13 +67,14 @@ def detonate_target(target: str, timeout: int = 15) -> dict:
 
         # ── Execute inside Docker (HARDENED ISOLATION) ──
         try:
-            target_sanitized = target.replace("'", "").replace('"', '').replace(";", "")
-
-            sandbox_script = f"""
+            # The target is passed as an environment variable and always quoted,
+            # so it is never parsed as shell syntax (previously only quotes and
+            # semicolons were stripped, leaving $(...), backticks, | and &&).
+            sandbox_script = """
             apk add --no-cache curl strace tcpdump >/dev/null 2>&1
             tcpdump -i any port 53 -l -n >/tmp/dns.log 2>/dev/null &
-            strace -f -e trace=execve echo {target_sanitized} >/dev/null
-            curl -s -I {target_sanitized} >/dev/null 2>&1
+            strace -f -e trace=execve echo "$CS_TARGET" >/dev/null
+            curl -s -I -- "$CS_TARGET" >/dev/null 2>&1
             sleep 1
             cat /tmp/dns.log
             """
@@ -79,6 +87,8 @@ def detonate_target(target: str, timeout: int = 15) -> dict:
                 "--cpus", "0.5",
                 "--security-opt", "no-new-privileges",
                 "--network", "none",  # No external network — capture only
+                "--cap-drop", "ALL",
+                "-e", f"CS_TARGET={target}",
                 "alpine:latest",
                 "sh", "-c", sandbox_script
             ]
@@ -137,9 +147,12 @@ def _simulate_detonation(target: str, job_id: str) -> dict:
     ip_suffix = 44 + (seed % 200)
     port = 4000 + (seed % 1000)
 
+    # Clearly labelled demo output: not evidence, never raises an alert.
     return {
         "job_id": job_id,
         "status": "completed",
+        "simulated": True,
+        "notice": "Docker is not available on this server. This is illustrative demo output, not an analysis of the target.",
         "target": target,
         "processes": [
             f"[{time.strftime('%H:%M:%S')}] explorer.exe (PID: {3000 + seed})",
