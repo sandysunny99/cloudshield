@@ -8,6 +8,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("KEV_ALLOW_FIXTURE", "1")  # synthetic KEV feed, tests only
 
 from agents.broker import ToolBroker, ToolDenied  # noqa: E402
 from agents.investigator import investigate  # noqa: E402
@@ -134,7 +135,7 @@ class TestInvestigation(unittest.TestCase):
         self.assertEqual(case["stop_reason"], "budget_exhausted")
 
     def test_unread_versions_reported_as_gap(self):
-        svc, _, _ = make_services(scan_result={"status": "completed", "engine": "osv-name-only",
+        svc, _, _ = make_services(scan_result={"status": "scanner_unavailable", "engine": "none",
                                                "vulnerabilities": []})
         case = investigate(svc, image="nginx:1.27")
         self.assertFalse(case["summary"]["coverage_complete"])

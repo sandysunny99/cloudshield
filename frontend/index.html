@@ -17,22 +17,13 @@
             <a href="/" class="logo" style="text-decoration: none; color: inherit;">
                 
                 <h1>CloudShield</h1>
-                <span class="subtitle">Unified Detection &amp; Remediation</span>
+                <span class="subtitle">Vulnerability and cloud security</span>
             </a>
             <div class="header-actions">
-                <button id="btn-scan" class="btn btn-primary" onclick="runScan()" aria-label="Run full security scan">
-                    Run EDR Scan
+                <button id="btn-vuln-panel" class="btn btn-primary" aria-label="Open container vulnerabilities">
+                    Vulnerabilities
                 </button>
-                <button id="btn-sandbox" class="btn btn-accent" onclick="openSandbox()" aria-label="Launch Sandbox Detonation">
-                    Malware Sandbox
-                </button>
-                <button class="btn btn-outline" id="btn-siem-panel" aria-label="Open SIEM & Network telemetry">
-                    Network (Suricata)
-                </button>
-                <button class="btn btn-outline" id="btn-telemetry-panel" aria-label="Open agent telemetry panel">
-                    EDR (Wazuh)
-                </button>
-                                <div class="nav-dropdown" id="cloud-security-dropdown">
+                <div class="nav-dropdown" id="cloud-security-dropdown">
                     <button class="btn btn-outline" id="btn-cloud-security" aria-label="Cloud Security">
                         Cloud Security <span style="font-size:0.6rem;margin-left:2px">▼</span>
                     </button>
@@ -42,22 +33,16 @@
                         <button class="dropdown-item" id="btn-bucket-panel">Storage / S3 Audit</button>
                     </div>
                 </div>
-                <button class="btn btn-outline" id="btn-hunt-panel" aria-label="Open Threat Hunting">
-                    Threat hunting
-                </button>
                 <button id="btn-export-report" class="btn btn-outline" onclick="exportReport()" aria-label="Download full security report JSON">
                     Export Report
                 </button>
                 <button class="btn btn-outline" id="btn-investigations-panel" aria-label="Open investigations">
-                    Investigations
+                    Cloud investigation
                 </button>
                 <button class="btn btn-outline" id="btn-remediation-panel" aria-label="Open remediation approvals">
                     Remediation
                 </button>
                 <span id="cs-session" class="session-chip"></span>
-                <button id="btn-deploy-agent" class="btn btn-deploy" onclick="openDeployModal()" aria-label="Deploy CloudShield Agent to an endpoint">
-                    Deploy Agent
-                </button>
             </div>
         </div>
     </header>
@@ -69,9 +54,9 @@
             <span class="sb-sep">|</span>
             <span class="sb-item">Global Risk: <strong id="sb-global-risk" style="padding: 0.1rem 0.4rem; border-radius: 4px; background: var(--bg-primary);">—</strong></span>
             <span class="sb-sep">|</span>
-            <span class="sb-item">Agents: <strong id="sb-agent-count">—</strong></span>
+            <span class="sb-item">Assets: <strong id="sb-agent-count">—</strong></span>
             <span class="sb-sep">|</span>
-            <span class="sb-item">Active Threats: <strong id="sb-threat-count">—</strong></span>
+            <span class="sb-item">Open findings: <strong id="sb-threat-count">—</strong></span>
             <span class="sb-sep">|</span>
             <span class="sb-item">Last Scan: <span id="sb-last-scan">N/A</span></span>
             <span class="sb-sep">|</span>
@@ -79,13 +64,24 @@
                 Alerts (<span id="sb-alert-count">0</span>)
             </span>
             <span class="sb-flex"></span>
-            <span class="sb-item sb-hint">Press <kbd>Enter</kbd> to scan &bull; <kbd>Esc</kbd> to close panels</span>
+            <span class="sb-item sb-hint"><kbd>Esc</kbd> closes panels</span>
             <span class="sb-sep">|</span>
             <span class="sb-item" style="color:var(--text-muted);font-size:0.72rem"> <span id="sb-last-updated">—</span></span>
         </div>
     </div>
 
     <main id="dashboard-main">
+        <!-- Container vulnerabilities: real discovery, scans, investigation, VEX -->
+        <section id="vuln-panel" class="section config-panel hidden">
+            <div class="panel-head">
+                <div>
+                    <h2 class="section-title">Container vulnerabilities</h2>
+                    <p class="config-description">Containers the backend can see, scanned with Trivy, Syft and Grype. Each finding links to the raw report it came from. The investigation agents check advisories, the SBOM and threat intel, then propose a VEX status; unclear cases stay under investigation.</p>
+                </div>
+            </div>
+            <div id="vuln-body"></div>
+        </section>
+
         <!-- Investigations: bounded agent with read-only tools -->
         <section id="investigations-panel" class="section config-panel hidden">
             <div class="panel-head">
@@ -102,210 +98,10 @@
             <div class="panel-head">
                 <div>
                     <h2 class="section-title">Remediation approvals</h2>
-                    <p class="config-description">Draft a fix, have a second admin approve it, preview it with a dry run, then apply it to the mock inventory. Every step is recorded.</p>
+                    <p class="config-description">Draft a fix, have a second admin approve it, preview it with a dry run, then apply it to an in-memory copy of the last live AWS collection. Nothing is written to AWS. Every step is recorded.</p>
                 </div>
             </div>
             <div id="remediation-body"></div>
-        </section>
-
-        <!-- Malware Detonation Sandbox -->
-        <section id="sandbox-panel" class="section config-panel hidden">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-                <div>
-                    <h2 class="section-title">Malware sandbox</h2>
-                    <p class="config-description">Run a URL or hash in a locked-down Alpine container (no network, all capabilities dropped) and capture process and DNS activity. When the server has no Docker, results are labelled as simulated.</p>
-                </div>
-                <div>
-                    <span class="badge" style="background: rgba(139,92,246,0.2); color: #c4b5fd; border: 1px solid #8b5cf6;">Environment: Docker (Alpine), if available</span>
-                </div>
-            </div>
-            
-            <div class="s3-input-group" style="display: flex; gap: 1rem; align-items: center; margin-top: 1rem;">
-                <input type="text" id="sandbox-target" aria-label="Enter URL, IP, or SHA256 hash" placeholder="e.g. 5e110750ba0b8e66e... or http://malicious-site.com" style="padding: 0.8rem; border-radius: 4px; border: 1px solid #8b5cf6; background: rgba(0,0,0,0.3); color: #fff; flex-grow: 1; font-family: monospace;">
-                <button id="btn-detonate" class="btn btn-primary" onclick="detonateSandbox()" style="background: #8b5cf6; border-color: #7c3aed;">
-                    Detonate Target
-                </button>
-            </div>
-
-            <!-- Sandbox Results View (Hidden by default) -->
-            <div id="sandbox-results" style="margin-top: 1.5rem; display: none;">
-                <div style="display: grid; grid-template-columns: 2fr 1fr; gap: 1rem;">
-                    <!-- Process Tree -->
-                    <div style="background: rgba(0,0,0,0.4); border: 1px solid var(--border-glass); border-radius: 4px; padding: 1rem;">
-                        <h3 style="margin-top: 0; font-size: 1rem; border-bottom: 1px solid var(--border-glass); padding-bottom: 0.5rem;">Process Tree Execution</h3>
-                        <div id="sandbox-process-tree" style="margin-top: 1rem; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: var(--text-secondary);">
-                            <div style="padding: 1rem; text-align: center;">Waiting for detonation...</div>
-                        </div>
-                    </div>
-                    
-                    <!-- Network & IOCs -->
-                    <div style="display: flex; flex-direction: column; gap: 1rem;">
-                        <div style="background: rgba(0,0,0,0.4); border: 1px solid var(--border-glass); border-radius: 4px; padding: 1rem;">
-                            <h3 style="margin-top: 0; font-size: 1rem; border-bottom: 1px solid var(--border-glass); padding-bottom: 0.5rem;">Network Connections</h3>
-                            <div id="sandbox-network" style="margin-top: 0.5rem; font-family: monospace; font-size: 0.8rem; color: var(--color-high);">
-                                No network activity detected.
-                            </div>
-                        </div>
-                        <div style="background: rgba(0,0,0,0.4); border: 1px solid var(--border-glass); border-radius: 4px; padding: 1rem; flex-grow: 1;">
-                            <h3 style="margin-top: 0; font-size: 1rem; border-bottom: 1px solid var(--border-glass); padding-bottom: 0.5rem;">Extracted IOCs</h3>
-                            <div id="sandbox-iocs" style="margin-top: 0.5rem; font-family: monospace; font-size: 0.8rem;">
-                                No IOCs available.
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </section>
-
-        <!-- Threat Hunting (Velociraptor Style) (NEW) -->
-        <section id="hunt-panel" class="section config-panel hidden">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-                <div>
-                    <h2 class="section-title">Threat hunting</h2>
-                    <p class="config-description">Search events reported by CloudShield agents. Quoted terms in a VQL-style query are matched as keywords; this is not a Velociraptor deployment.</p>
-                </div>
-                <div style="display: flex; gap: 0.5rem;">
-                    <button class="btn btn-sm btn-outline" id="btn-export-hunt" style="display:none;">Export JSON</button>
-                </div>
-            </div>
-            
-            <div style="margin-bottom: 1rem; display: flex; gap: 1.5rem;">
-                <label class="radio-label">
-                    <input type="radio" name="vql-template" value="process_creation" checked onclick="setVQLTemplate('process')"> Process Creation (Suspicious)
-                </label>
-                <label class="radio-label">
-                    <input type="radio" name="vql-template" value="autoruns" onclick="setVQLTemplate('autorun')"> Registry Autoruns
-                </label>
-                <label class="radio-label">
-                    <input type="radio" name="vql-template" value="network" onclick="setVQLTemplate('net')"> Active Network Connections
-                </label>
-            </div>
-            
-            <div class="s3-input-group" style="display: flex; gap: 1rem; align-items: center;">
-                <textarea id="vql-query" aria-label="Enter VQL Query" style="padding: 0.8rem; border-radius: 4px; border: 1px solid var(--border-glass); background: rgba(0,0,0,0.3); color: #fff; flex-grow: 1; font-family: 'JetBrains Mono', monospace; height: 80px;">SELECT * FROM Windows.System.Powershell.Execution() WHERE CommandLine =~ "Hidden|EncodedCommand"</textarea>
-                <button id="btn-run-hunt" class="btn btn-primary" onclick="runThreatHunt()" style="height: 80px;">
-                    Execute Hunt
-                </button>
-            </div>
-            
-            <!-- Result Container -->
-            <div id="hunt-results" style="margin-top: 1rem; padding: 1rem; border-radius: 4px; background: rgba(0,0,0,0.4); border: 1px solid var(--border-glass); display: none;">
-                <div style="font-family: monospace; font-size: 0.85rem; color: var(--text-secondary);">Awaiting execution...</div>
-            </div>
-        </section>
-
-        <!-- System Telemetry Panel (NEW) -->
-        <section id="telemetry-panel" class="section config-panel hidden" style="margin-top: 1rem;">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-                <div>
-                    <h2 class="section-title">Local Agent Telemetry</h2>
-                    <p class="config-description">Real-time stats from active CloudShield agents. Ensure your agent is running directly on the host.</p>
-                </div>
-                <div>
-                    <span id="agent-status-badge" class="badge badge-low" style="background:var(--bg-primary); border: 1px solid var(--border-glass); color:var(--text-secondary);">Offline</span>
-                </div>
-            </div>
-
-            <div id="telemetry-loading" style="padding:1.5rem 0;">
-                <div class="skeleton-agent-card">
-                    <div class="skel-header">
-                        <div class="skel-line" style="width:40%;height:14px;"></div>
-                        <div class="skel-line" style="width:20%;height:20px;"></div>
-                    </div>
-                    <div class="skel-line" style="width:70%;height:10px;margin-top:0.6rem"></div>
-                    <div class="skel-line" style="width:55%;height:10px;"></div>
-                    <div class="skel-line" style="width:80%;height:7px;margin-top:0.9rem"></div>
-                    <div class="skel-line" style="width:60%;height:7px;"></div>
-                </div>
-            </div>
-            
-            <div id="fleet-controls" style="display: none; justify-content: space-between; align-items: center; margin-top: 1rem; background: rgba(0,0,0,0.2); padding: 0.75rem 1rem; border-radius: 4px; border: 1px solid var(--border-glass);">
-                <div style="font-size: 0.85rem; display: flex; gap: 1rem;">
-                    <div><span style="color:var(--text-secondary);">Total Score:</span> <strong id="fleet-health-score" style="color:var(--color-low);">100%</strong></div>
-                    <div><span style="color:var(--text-secondary);">Total Hosts:</span> <strong id="fleet-total-count">0</strong></div>
-                    <div><span style="color:var(--text-secondary);">Critical:</span> <strong id="fleet-critical-count" style="color:var(--color-critical);">0</strong></div>
-                </div>
-                <div>
-                    <select id="agent-sort-select" style="background: rgba(255,255,255,0.05); color: #fff; border: 1px solid var(--border-glass); padding: 0.25rem 0.5rem; border-radius: 4px; font-size: 0.8rem;">
-                        <option value="risk">Sort by Risk</option>
-                        <option value="health">Sort by Health</option>
-                        <option value="name">Sort by Name</option>
-                    </select>
-                </div>
-            </div>
-
-            <div id="telemetry-container" style="display: flex; flex-direction: column; gap: 1.5rem; margin-top: 1rem;">
-                <!-- Agents injected here -->
-            </div>
-            
-        </section>
-
-        <!-- Attack Dashboard (Phase 2) -->
-        <section id="attack-dashboard" class="section config-panel hidden" style="margin-top: 1rem;">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start;">
-                <div>
-                    <h2 class="section-title">Attack Dashboard</h2>
-                    <p class="config-description">Real-time visibility into Cloudflare WAF edge blocks and spoofing origins.</p>
-                </div>
-                <div>
-                    <button class="btn btn-sm btn-outline" onclick="fetchSecurityMetrics()">
-                        Refresh
-                    </button>
-                </div>
-            </div>
-
-            <div class="cards-grid" style="margin-top: 1rem;">
-                <div class="card card-vulns">
-                    <div class="card-icon"></div>
-                    <div class="card-value" id="metric-blocked-ips">0</div>
-                    <div class="card-label">Active Edge Bans</div>
-                </div>
-                <div class="card card-correlated">
-                    <div class="card-icon"></div>
-                    <div class="card-value" id="metric-attack-ips">0</div>
-                    <div class="card-label">Spoofing Origins</div>
-                </div>
-                <div class="card" style="border-color:rgba(239,68,68,0.3);background:rgba(239,68,68,0.04);">
-                    <div class="card-icon"></div>
-                    <div class="card-value" id="metric-attack-rate">0</div>
-                    <div class="card-label">Attack Rate (req/min)</div>
-                </div>
-                <div class="card" style="border-color:rgba(249,115,22,0.3);background:rgba(249,115,22,0.04);">
-                    <div class="card-icon"></div>
-                    <div class="card-value" id="metric-peak-rate">0</div>
-                    <div class="card-label">Peak Rate</div>
-                </div>
-            </div>
-
-            <!-- Attack Mini Charts -->
-            <div style="margin-top:1.5rem;display:grid;grid-template-columns:1fr 1fr;gap:1rem;">
-                <div class="chart-card">
-                    <h3>Attack Rate Over Time</h3>
-                    <canvas id="attack-rate-chart" height="110"></canvas>
-                </div>
-                <div class="chart-card">
-                    <h3>Risk Score Trend</h3>
-                    <canvas id="risk-trend-chart" height="110"></canvas>
-                </div>
-            </div>
-
-            <div style="margin-top: 1.5rem; background: rgba(0,0,0,0.2); padding: 1rem; border: 1px solid var(--border-glass); border-radius: 4px;">
-                <h3 style="margin-top:0; font-size: 1rem;">Currently Blocked IPs</h3>
-                <div id="blocked-ips-list" style="margin-top: 1rem; display: flex; flex-direction: column; gap: 0.5rem;">
-                    <div style="color:var(--text-secondary); font-size: 0.85rem;">No active blocks.</div>
-                </div>
-            </div>
-
-            <!-- SOC Event Stream -->
-            <div style="margin-top: 1.5rem; border: 1px solid var(--border-glass); border-radius: 4px; overflow: hidden;">
-                <div style="display:flex; justify-content:space-between; align-items:center; padding: 0.6rem 1rem; background: rgba(0,0,0,0.3); border-bottom: 1px solid var(--border-glass);">
-                    <h3 style="margin:0; font-size: 0.95rem;"> SOC Event Stream</h3>
-                    <span style="font-size: 0.75rem; color: var(--text-secondary);">Real-time security event log</span>
-                </div>
-                <div id="soc-timeline-list" class="soc-timeline">
-                    <div class="soc-empty">No events recorded. System nominal.</div>
-                </div>
-            </div>
         </section>
 
         <!-- Alerts Section (NEW) -->
@@ -528,81 +324,11 @@
     </main>
 
     <footer>
-        <p>CloudShield v3 &mdash; AI-Augmented Unified Cloud &amp; Container Security Platform</p>
-        <p style="margin-top:0.3rem;font-size:0.72rem;color:var(--text-muted);">Keyboard: <kbd style="font-family:monospace;background:rgba(255,255,255,0.08);padding:0.1rem 0.3rem;border-radius:3px;">Enter</kbd> Run Scan &bull; <kbd style="font-family:monospace;background:rgba(255,255,255,0.08);padding:0.1rem 0.3rem;border-radius:3px;">Esc</kbd> Close Panel</p>
+        <p>CloudShield &mdash; vulnerability and cloud security. Agentic investigation is read-only and evidence-bound.</p>
+        <p style="margin-top:0.3rem;font-size:0.72rem;color:var(--text-muted);">Keyboard: <kbd style="font-family:monospace;background:rgba(255,255,255,0.08);padding:0.1rem 0.3rem;border-radius:3px;">Esc</kbd> Close Panel</p>
     </footer>
 
     <div id="toast-container" class="toast-container"></div>
-
-    <!-- ── Deploy Agent Modal ── -->
-    <div id="deploy-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="deploy-modal-title" onclick="closeDeployModalOutside(event)">
-        <div class="modal-box deploy-modal-box">
-            <div class="modal-header">
-                <div class="modal-title-group">
-                    
-                    <div>
-                        <h2 id="deploy-modal-title" class="modal-title">Deploy CloudShield Agent</h2>
-                        <p class="modal-subtitle">Install on any endpoint to stream live telemetry to this dashboard</p>
-                    </div>
-                </div>
-                <button class="modal-close-btn" onclick="closeDeployModal()" aria-label="Close modal"></button>
-            </div>
-
-            <div class="deploy-steps">
-                <!-- Step 1: Download -->
-                <div class="deploy-step">
-                    <div class="step-number">1</div>
-                    <div class="step-content">
-                        <h3 class="step-title">Download the Agent</h3>
-                        <p class="step-desc">A lightweight executable — no Python installation required on the target machine.</p>
-                        <div class="deploy-download-row">
-                            <button id="btn-download-agent" class="btn btn-primary btn-lg" onclick="downloadAgent()">
-                                Download cloudshield-agent.exe
-                            </button>
-                            <span id="deploy-trivy-note" class="deploy-note"> Install <a href="https://github.com/aquasecurity/trivy/releases" target="_blank" rel="noopener" class="deploy-link">Trivy</a> for vulnerability scanning (optional)</span>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Step 2: API Key -->
-                <div class="deploy-step">
-                    <div class="step-number">2</div>
-                    <div class="step-content">
-                        <h3 class="step-title">Your Dashboard API Key</h3>
-                        <p class="step-desc">This key links the agent to your CloudShield dashboard. Keep it private.</p>
-                        <div class="api-key-box">
-                            <code id="deploy-api-key" class="api-key-text">Loading...</code>
-                            <button class="btn btn-sm btn-copy" onclick="copyApiKey()" title="Copy API Key"> Copy</button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Step 3: Run -->
-                <div class="deploy-step">
-                    <div class="step-number">3</div>
-                    <div class="step-content">
-                        <h3 class="step-title">Run on the Endpoint</h3>
-                        <p class="step-desc">Double-click the exe and enter your API key when prompted, or run via PowerShell:</p>
-                        <div class="cli-box">
-                            <code id="deploy-cli-cmd" class="cli-code">Loading...</code>
-                            <button class="btn btn-sm btn-copy" onclick="copyCliCmd()" title="Copy command"> Copy</button>
-                        </div>
-                        <p class="step-desc" style="margin-top:0.6rem;">Or one-line install &amp; run:</p>
-                        <div class="cli-box">
-                            <code id="deploy-oneliner" class="cli-code">Loading...</code>
-                            <button class="btn btn-sm btn-copy" onclick="copyOneliner()" title="Copy one-liner"> Copy</button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Status -->
-                <div class="deploy-status-row">
-                    <span class="deploy-status-indicator"></span>
-                    <span>Once running, the agent appears in <strong>Endpoints</strong> within 30 seconds</span>
-                </div>
-            </div>
-        </div>
-    </div>
 
     <!-- ── Alerts Modal ── -->
     <div id="alerts-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="alerts-modal-title" onclick="closeAlertsModalOutside(event)">

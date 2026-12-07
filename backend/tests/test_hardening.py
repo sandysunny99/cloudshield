@@ -6,20 +6,18 @@ No network, cloud credentials, Docker, Redis or Trivy are needed.
 """
 
 import hashlib
-import hmac
 import json
 import os
 import sys
 import time
-import uuid
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("KEV_ALLOW_FIXTURE", "1")  # synthetic KEV feed, tests only
 
 # Environment must be set before the app and auth modules are imported.
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-os.environ["AGENT_KEYS"] = "test-agent-key-0123456789"
 os.environ["JWT_SECRET"] = "test-jwt-secret-that-is-long-enough-0123456789"
 os.environ["CLOUDSHIELD_ADMIN_PASSWORD"] = "admin-test-pw"
 os.environ["CLOUDSHIELD_ANALYST_PASSWORD"] = "analyst-test-pw"
@@ -45,15 +43,6 @@ def get_app():
             _APP.config["TESTING"] = True
             _APP.config["RATELIMIT_ENABLED"] = False
     return _APP
-
-
-def sign(path, body, key="test-agent-key-0123456789", ts=None, nonce=None):
-    ts = ts or str(time.time())
-    nonce = nonce or uuid.uuid4().hex
-    target = f"POST\n{path}\n{ts}\n{nonce}\n{body}"
-    sig = hmac.new(key.encode(), target.encode(), hashlib.sha256).hexdigest()
-    return {"Content-Type": "application/json", "x-agent-signature": sig,
-            "x-agent-timestamp": ts, "x-agent-nonce": nonce}
 
 
 # ════════════════════════════════════════════════════════════
@@ -177,18 +166,14 @@ class TestPolicyCompleteness(unittest.TestCase):
 
 class TestOsvFallbackHonesty(unittest.TestCase):
 
-    def test_name_only_advisories_are_not_findings(self):
+    def test_no_scanner_means_not_scanned(self):
         from services import trivy_service
-        fake = mock.MagicMock(status_code=200)
-        fake.json.return_value = {"vulns": [{"id": "CVE-2000-0001", "summary": "old",
-                                             "database_specific": {"severity": "CRITICAL"}}]}
-        with mock.patch.object(trivy_service.requests, "post", return_value=fake):
+        with mock.patch.object(trivy_service.requests, "post") as post:
             res = trivy_service._scan_via_osv_fallback("nginx:1.27", "t")
+        post.assert_not_called()  # no guessing by image name
+        self.assertEqual(res["status"], "scanner_unavailable")
         self.assertEqual(res["vulnerabilities"], [])
-        self.assertEqual(res["summary"]["critical"], 0)
-        self.assertEqual(len(res["unverified_advisories"]), 1)
-        self.assertFalse(res["unverified_advisories"][0]["version_matched"])
-        self.assertFalse(res["coverage"]["version_matched"])
+        self.assertIsNone(res["summary"]["total"])  # unknown, not zero
 
     def test_image_flag_injection_rejected(self):
         from services.trivy_service import scan_container_image
@@ -294,47 +279,56 @@ class TestApiHardening(unittest.TestCase):
         r = self.client.post("/api/auth/login", json={"username": "admin", "password": "password123"})
         self.assertEqual(r.status_code, 401)
 
-    def test_agent_key_needs_admin(self):
-        self.assertEqual(self.client.get("/api/agent-keys").status_code, 401)
-        r = self.client.get("/api/agent-keys", headers=self.login("analyst", "analyst-test-pw"))
-        self.assertEqual(r.status_code, 403)
-        r = self.client.get("/api/agent-keys", headers=self.login("admin", "admin-test-pw"))
-        self.assertEqual(r.get_json()["api_key"], "test-agent-key-0123456789")
+    def test_edr_routes_removed(self):
+        for path in ("/api/agent-keys", "/api/agent-status", "/api/download-agent"):
+            self.assertEqual(self.client.get(path).status_code, 404, path)
+        for path in ("/api/agent/events", "/api/agent-scan", "/api/agent/report", "/api/hunt",
+                     "/api/sandbox/analyze"):
+            self.assertEqual(self.client.post(path, json={}).status_code, 404, path)
 
-    def test_dashboard_summary_does_not_leak_key(self):
-        body = self.client.get("/api/dashboard-summary").get_data(as_text=True)
-        self.assertNotIn("test-agent-key-0123456789", body)
+    def test_no_fabricated_metrics_or_timeline(self):
+        m = self.client.get("/api/security-metrics").get_json()["metrics"]
+        self.assertEqual(m["blocked_ips"], [])
+        self.assertEqual(m["recent_attacks"], [])
+        self.assertEqual(m["attack_rate"], 0)
+        events = self.client.get("/api/soc-timeline").get_json()["events"]
+        self.assertFalse(any("lsass" in e.get("message", "") for e in events))
+
+    def test_summary_risk_not_evaluated_without_scan(self):
+        data = self.client.get("/api/dashboard-summary").get_json()["data"]
+        self.assertNotIn("agents", data)
+        self.assertNotIn("deploy", data)
 
     def test_forged_token_rejected(self):
         import jwt
         tok = jwt.encode({"sub": "admin", "role": "admin", "exp": int(time.time()) + 60},
                          "super-secret-dev-key", algorithm="HS256")
-        r = self.client.get("/api/agent-keys", headers={"Authorization": "Bearer " + tok})
+        r = self.client.get("/api/remediation/plans", headers={"Authorization": "Bearer " + tok})
         self.assertEqual(r.status_code, 401)
-
-    def test_unsigned_agent_events_rejected(self):
-        r = self.client.post("/api/agent/events", json={"hostname": "h", "detail": "x"})
-        self.assertEqual(r.status_code, 401)
-
-    def test_signed_agent_events_accepted_once(self):
-        body = json.dumps({"hostname": "h1", "type": "process_anomaly", "detail": "test"})
-        headers = sign("/api/agent/events", body)
-        with mock.patch("services.correlation_engine.process_event", return_value=None):
-            r1 = self.client.post("/api/agent/events", data=body, headers=headers)
-            r2 = self.client.post("/api/agent/events", data=body, headers=headers)
-        self.assertEqual(r1.status_code, 200, r1.get_data(as_text=True))
-        self.assertEqual(r2.status_code, 409)  # replay
 
     def test_live_aws_scan_requires_auth(self):
         self.assertEqual(self.client.post("/api/scan/aws").status_code, 401)
         r = self.client.post("/api/scan/cloud", data="", content_type="application/json")
         self.assertEqual(r.status_code, 401)
 
+    def _load_test_inventory(self):
+        # Test-only synthetic inventory, injected directly; the API never loads samples.
+        from services.remediation_workflow import inventory_from_config
+        get_app().config["REMEDIATION_SERVICE"].executor.inventory = inventory_from_config(
+            {"security_groups": [{"id": "sg-test-web", "name": "test-web",
+                                  "ingress_rules": [{"protocol": "tcp", "port": 22, "cidr": "0.0.0.0/0"}]}]})
+
+    def test_remediation_inventory_not_connected_by_default(self):
+        analyst = self.login("analyst", "analyst-test-pw")
+        r = self.client.get("/api/remediation/inventory", headers=analyst).get_json()
+        self.assertEqual(r["source"], "not_connected")
+
     def test_remediation_api_flow(self):
+        self._load_test_inventory()
         analyst = self.login("analyst", "analyst-test-pw")
         admin = self.login("admin", "admin-test-pw")
         r = self.client.post("/api/remediation/plans", headers=analyst,
-                             json={"action": "sg_revoke_world_ingress", "resource_id": "sg-demo-web"})
+                             json={"action": "sg_revoke_world_ingress", "resource_id": "sg-test-web"})
         self.assertEqual(r.status_code, 201, r.get_json())
         pid = r.get_json()["data"]["id"]
         # analyst may not approve or execute
@@ -349,9 +343,17 @@ class TestApiHardening(unittest.TestCase):
         self.assertTrue(r.get_json()["data"]["verified"])
 
     def test_investigation_api(self):
-        self.assertEqual(self.client.post("/api/investigations", json={"use_sample": True}).status_code, 401)
+        self.assertEqual(self.client.post("/api/investigations", json={}).status_code, 401)
         analyst = self.login("analyst", "analyst-test-pw")
-        r = self.client.post("/api/investigations", headers=analyst, json={"use_sample": True})
+        r = self.client.post("/api/investigations", headers=analyst, json={})
+        self.assertEqual(r.status_code, 409)  # no live collection, no sample fallback
+        self.assertEqual(r.get_json()["state"], "no_evidence")
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "sample_data", "bad_aws_config.json"), encoding="utf-8") as fh:
+            fixture = json.load(fh)  # test fixture, sent explicitly
+        from services.remediation_workflow import inventory_from_config
+        get_app().config["REMEDIATION_SERVICE"].executor.inventory = inventory_from_config(fixture)
+        r = self.client.post("/api/investigations", headers=analyst, json={"cloud_config": fixture})
         self.assertEqual(r.status_code, 201, r.get_json())
         case = r.get_json()["data"]
         self.assertEqual(case["stop_reason"], "complete")
@@ -364,42 +366,11 @@ class TestApiHardening(unittest.TestCase):
         self.assertEqual(self.client.get("/api/threat-intel/not-an-ip").status_code, 400)
         self.assertEqual(self.client.get("/api/cve/not-a-cve").status_code, 400)
 
-    def test_hunt_returns_no_fabricated_rows(self):
-        r = self.client.post("/api/hunt", json={"query": "zzz-no-such-term-powershell-hidden"})
-        self.assertEqual(r.get_json()["results"], [])
-
     def test_spoofed_cf_header_not_trusted_by_default(self):
         with get_app().test_request_context("/", headers={"CF-Connecting-IP": "1.2.3.4"},
                                             environ_base={"REMOTE_ADDR": "9.9.9.9"}):
             from flask_limiter.util import get_remote_address
             self.assertEqual(get_remote_address(), "9.9.9.9")
-
-
-class TestSandboxSafety(unittest.TestCase):
-
-    def test_simulation_is_labelled(self):
-        from services import sandbox_service
-        with mock.patch.object(sandbox_service.shutil, "which", return_value=None):
-            res = sandbox_service.detonate_target("http://example.test")
-        self.assertTrue(res["simulated"])
-
-    def test_target_not_interpolated_into_shell(self):
-        from services import sandbox_service
-        captured = {}
-
-        def fake_run(cmd, **kw):
-            captured["cmd"] = cmd
-            return mock.MagicMock(stderr="", stdout="")
-        with mock.patch.object(sandbox_service.shutil, "which", return_value="/usr/bin/docker"), \
-                mock.patch.object(sandbox_service.subprocess, "run", side_effect=fake_run):
-            sandbox_service.detonate_target("x$(touch /tmp/pwn)")
-        script = captured["cmd"][-1]
-        self.assertNotIn("touch /tmp/pwn", script)
-        self.assertIn("CS_TARGET=x$(touch /tmp/pwn)", captured["cmd"])
-
-    def test_control_chars_rejected(self):
-        from services.sandbox_service import detonate_target
-        self.assertEqual(detonate_target("a\nb")["status"], "error")
 
 
 if __name__ == "__main__":
