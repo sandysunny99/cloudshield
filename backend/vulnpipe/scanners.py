@@ -265,32 +265,33 @@ def ingest(kind, raw_bytes, provenance, expected_image_id=None, run_id=None, col
         # digest and lists the expected id among its manifest or repo digests.
         parsed["image_id"] = expected
         identity_via = "repo_digest"
-    evidence = store.save_evidence(raw_bytes, "sbom" if kind == "syft" else "vuln_report", kind,
-                                   parsed.get("tool_version"), parsed["image_id"], provenance,
-                                   collected_at=collected_at or parsed.get("created_at"))
-    run = {"run_id": run_id, "scanner": kind, "image_id": parsed["image_id"], "status": "completed",
-           "provenance": provenance, "tool_version": parsed.get("tool_version"),
-           "evidence_id": evidence["evidence_id"], "completed_at": store.now(),
-           "identity_via": identity_via}
-    if reported != parsed["image_id"]:
-        run["reported_image_id"] = reported
-    if kind == "syft":
-        run["package_count"] = len(parsed["packages"])
-        run["distro"] = {k: parsed["distro"].get(k) for k in ("id", "versionID", "prettyName") if parsed["distro"].get(k)}
-    else:
-        run["finding_ids"] = record_findings(parsed, evidence, run_id)
-        run["finding_count"] = len(run["finding_ids"])
-        run["coverage"] = parsed.get("coverage")
-        if kind == "grype":
-            run["db"] = parsed.get("db")
-    img = store.get("images", parsed["image_id"]) or {"image_id": parsed["image_id"]}
-    if parsed.get("repo_digests"):
-        img.setdefault("repo_digests", parsed["repo_digests"])
-    if kind == "syft":
-        img["sbom_evidence_id"] = evidence["evidence_id"]
-    store.put("images", parsed["image_id"], img)
-    store.put("scan_runs", run_id, run)
-    return run
+    with store.batch():
+        evidence = store.save_evidence(raw_bytes, "sbom" if kind == "syft" else "vuln_report", kind,
+                                       parsed.get("tool_version"), parsed["image_id"], provenance,
+                                       collected_at=collected_at or parsed.get("created_at"))
+        run = {"run_id": run_id, "scanner": kind, "image_id": parsed["image_id"], "status": "completed",
+               "provenance": provenance, "tool_version": parsed.get("tool_version"),
+               "evidence_id": evidence["evidence_id"], "completed_at": store.now(),
+               "identity_via": identity_via}
+        if reported != parsed["image_id"]:
+            run["reported_image_id"] = reported
+        if kind == "syft":
+            run["package_count"] = len(parsed["packages"])
+            run["distro"] = {k: parsed["distro"].get(k) for k in ("id", "versionID", "prettyName") if parsed["distro"].get(k)}
+        else:
+            run["finding_ids"] = record_findings(parsed, evidence, run_id)
+            run["finding_count"] = len(run["finding_ids"])
+            run["coverage"] = parsed.get("coverage")
+            if kind == "grype":
+                run["db"] = parsed.get("db")
+        img = store.get("images", parsed["image_id"]) or {"image_id": parsed["image_id"]}
+        if parsed.get("repo_digests"):
+            img.setdefault("repo_digests", parsed["repo_digests"])
+        if kind == "syft":
+            img["sbom_evidence_id"] = evidence["evidence_id"]
+        store.put("images", parsed["image_id"], img)
+        store.put("scan_runs", run_id, run)
+        return run
 
 
 def sbom_packages(image_id):
