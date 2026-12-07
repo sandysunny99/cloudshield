@@ -9,6 +9,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("cloudshield.agent")
 
 import os
+import hmac
+import hashlib
+import uuid
+from urllib.parse import urlparse
+
+AGENT_KEY = os.environ.get("CLOUDSHIELD_AGENT_KEY", "")
 
 API_URL = os.environ.get("CLOUDSHIELD_API_URL", "https://cloudshield-tya3.onrender.com/api/agent/events")
 HOSTNAME = socket.gethostname()
@@ -19,6 +25,19 @@ SUSPICIOUS_KEYWORDS = [
     "mimikatz", "lsass", "nc.exe", "netcat", 
     "wget", "curl", "/dev/tcp"
 ]
+
+def signed_post(url, payload):
+    """POST a JSON payload with the HMAC headers the backend requires."""
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    ts = str(time.time())
+    nonce = uuid.uuid4().hex
+    path = urlparse(url).path
+    target = f"POST\n{path}\n{ts}\n{nonce}\n{body}"
+    sig = hmac.new(AGENT_KEY.encode(), target.encode(), hashlib.sha256).hexdigest()
+    headers = {"Content-Type": "application/json", "x-agent-signature": sig,
+               "x-agent-timestamp": ts, "x-agent-nonce": nonce}
+    return requests.post(url, data=body, headers=headers, timeout=2)
+
 
 def scan_processes():
     """Scan all running processes for behavioral anomalies."""
@@ -57,6 +76,8 @@ def scan_processes():
     return events
 
 def run_agent():
+    if not AGENT_KEY:
+        raise SystemExit("Set CLOUDSHIELD_AGENT_KEY to the backend's agent signing key.")
     logger.info(f"CloudShield EDR Agent started on {HOSTNAME}. Monitoring processes...")
     seen_pids = set()
     
@@ -79,7 +100,7 @@ def run_agent():
                 }
                 
                 try:
-                    requests.post(API_URL, json=payload, timeout=2)
+                    signed_post(API_URL, payload)
                 except Exception as e:
                     logger.error(f"Failed to send telemetry to backend: {e}")
                     
@@ -100,7 +121,7 @@ def run_agent():
                 "open_ports": [],
                 "vulnerabilities": []
             }
-            requests.post(API_URL.replace('/agent/events', '/agent-scan'), json=heartbeat_payload, timeout=2)
+            signed_post(API_URL.replace('/agent/events', '/agent-scan'), heartbeat_payload)
         except Exception:
             pass
 

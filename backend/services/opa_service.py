@@ -28,40 +28,75 @@ def _opa_available() -> bool:
 
 
 def _normalize_input(data: dict) -> dict:
-    """Normalizes arbitrary input into strict OPA-compliant lists."""
+    """
+    Normalize arbitrary input into the lists the policies expect.
+
+    Unknown values stay None ("unknown") instead of defaulting to a compliant
+    value, and sections the policies understand (containers, RDS, VPCs,
+    coverage gaps) are passed through instead of being dropped.
+    """
     normalized = {
         "s3_buckets": [],
         "iam_roles": [],
-        "security_groups": []
+        "security_groups": [],
+        "containers": list(data.get("containers") or []),
+        "rds_instances": list(data.get("rds_instances") or []),
+        "vpcs": list(data.get("vpcs") or []),
+        "coverage_gaps": list(data.get("coverage_gaps") or []),
     }
 
-    # Handle S3
-    if "s3" in data:
+    if isinstance(data.get("s3"), dict):
+        s3 = data["s3"]
         normalized["s3_buckets"].append({
-            "name": data["s3"].get("bucket_name", "unknown"),
-            "public": data["s3"].get("public", False),
-            "encryption": bool(data["s3"].get("encryption", True))
+            "name": s3.get("bucket_name", "unknown"),
+            "public": s3.get("public"),
+            "encryption": s3.get("encryption"),
+            "logging": s3.get("logging"),
         })
     elif "s3_buckets" in data:
-        normalized["s3_buckets"] = data["s3_buckets"]
+        normalized["s3_buckets"] = list(data["s3_buckets"] or [])
 
-    # Handle IAM
-    if "iam" in data and "users" in data["iam"]:
+    if isinstance(data.get("iam"), dict) and "users" in data["iam"]:
         for user in data["iam"]["users"]:
             normalized["iam_roles"].append({
                 "name": user.get("name", "unknown"),
-                # Remap "policy" to a mock policies list for basic compatibility or direct access depending on Rego
-                "policy": user.get("policy", "")
+                "policy": user.get("policy", ""),
+                "policies": user.get("policies", []),
             })
     elif "iam_roles" in data:
-        normalized["iam_roles"] = data["iam_roles"]
+        normalized["iam_roles"] = list(data["iam_roles"] or [])
 
-    # Handle Security Groups
-    if "security_groups" in data:
-        # Phase 4 strict normalizer pass-through since schema exactly matches arrays
-        normalized["security_groups"] = data["security_groups"]
+    for sg in data.get("security_groups") or []:
+        sg = dict(sg)
+        rules = sg.get("inbound", sg.get("ingress_rules", []))
+        sg["inbound"] = rules
+        sg["ingress_rules"] = rules
+        normalized["security_groups"].append(sg)
 
     return normalized
+
+
+def _flag(value):
+    """Return True/False for a boolean-ish attribute, or None when unknown.
+
+    Accepts plain booleans and the collector's {"enabled": bool|None} shape.
+    """
+    if isinstance(value, dict):
+        value = value.get("enabled")
+    if value is None:
+        return None
+    return bool(value)
+
+
+def _is_wildcard_policy(role) -> bool:
+    if "*:*" in str(role.get("policy") or ""):
+        return True
+    for pol in role.get("policies") or []:
+        actions = pol.get("action") if isinstance(pol.get("action"), list) else [pol.get("action")]
+        resources = pol.get("resource") if isinstance(pol.get("resource"), list) else [pol.get("resource")]
+        if any(a in ("*", "*:*") for a in actions) and "*" in resources:
+            return True
+    return False
 
 
 def evaluate_cloud_config(config: dict, policy_name: str = "cloudshield") -> dict:
@@ -79,9 +114,7 @@ def evaluate_cloud_config(config: dict, policy_name: str = "cloudshield") -> dic
 
     scanned_at = datetime.utcnow().isoformat() + "Z"
     
-    print("RAW INPUT:", config, flush=True)
     normalized_config = _normalize_input(config)
-    print("NORMALIZED:", normalized_config, flush=True)
 
     # Phase 3: Evaluate via OPA or Built-in fallback
     if _opa_available():
@@ -170,24 +203,41 @@ def _evaluate_builtin(config: dict, scanned_at: str) -> dict:
             "resource":    resource,
         })
 
+    unknown = []
+
+    def unknown_check(check, resource):
+        unknown.append({"check": check, "resource": resource, "result": "unknown"})
+
     # ── S3 / Blob Storage Rules ──
     for bucket in config.get("s3_buckets", []):
         name = bucket.get("name", "unnamed")
-        
-        # Phase 4 exact logic:
-        if bucket.get("public"):
+        public = _flag(bucket.get("public"))
+        if public:
             add("CRITICAL", "S3 bucket is public", "S3 bucket is public", name)
-            
-        if not bucket.get("encryption"):
+        elif public is None:
+            unknown_check("s3_public_access", name)
+
+        encryption = _flag(bucket.get("encryption"))
+        if encryption is False:
             add("HIGH", "S3 encryption disabled", "S3 encryption disabled", name)
+        elif encryption is None:
+            unknown_check("s3_encryption", name)
+
+        if "logging" in bucket:
+            logging_on = _flag(bucket.get("logging"))
+            if logging_on is False:
+                add("MEDIUM", "S3 access logging disabled", "S3 access logging disabled", name)
+            elif logging_on is None:
+                unknown_check("s3_logging", name)
 
     # ── IAM Rules ──
     for role in config.get("iam_roles", []):
         name = role.get("name", "unnamed")
-        policy = role.get("policy", "")
-        # Phase 4 exact logic:
-        if "*:*" in policy:
-            add("CRITICAL", "IAM full access", "IAM full access", name)
+        if role.get("policies") is None and not role.get("policy"):
+            unknown_check("iam_wildcard", name)
+            continue
+        if _is_wildcard_policy(role):
+            add("CRITICAL", "IAM full access", "IAM full access: wildcard action on wildcard resource", name)
 
     # ── Security Groups / Firewall ──
     for sg in config.get("security_groups", []):
@@ -195,7 +245,7 @@ def _evaluate_builtin(config: dict, scanned_at: str) -> dict:
         rules = sg.get("inbound", sg.get("ingress_rules", []))
         for rule in rules:
             # Phase 4 exact logic:
-            if rule.get("cidr") == "0.0.0.0/0":
+            if rule.get("cidr") in ("0.0.0.0/0", "::/0"):
                 add("HIGH", f"Port {rule.get('port')} open to internet", f"Port {rule.get('port')} open to internet", name)
 
     # ── Container / ECS Rules ──
@@ -233,13 +283,17 @@ def _evaluate_builtin(config: dict, scanned_at: str) -> dict:
             add("MEDIUM", "VPC Flow Logs Disabled",
                 f"VPC '{name}' does not have flow logging enabled. Network activity is unmonitored.", name)
 
+    gaps = config.get("coverage_gaps", [])
     return {
         "status":     "completed",
         "engine":     "builtin",
         "scanned_at": scanned_at,
         "violations": violations,
         "summary":    _build_summary(violations),
+        "coverage":   {"complete": not unknown and not gaps,
+                       "unknown_checks": unknown, "gaps": gaps},
         "message":    f"Policy evaluation complete. {len(violations)} violation(s) found."
+                      + (f" {len(unknown) + len(gaps)} check(s) could not be evaluated." if (unknown or gaps) else "")
     }
 
 

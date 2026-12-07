@@ -24,7 +24,7 @@ from botocore.config import Config
 import hmac
 import hashlib
 from functools import wraps
-from flask import Flask, jsonify, request, abort, Response, stream_with_context
+from flask import Flask, jsonify, request, abort, Response, stream_with_context, g
 
 # In-memory agent telemetry cache (keyed by agentId)
 # Populated by /api/agent-scan to allow /api/report/unified to read live data
@@ -73,10 +73,14 @@ def verify_hmac(f):
         #    Using `request.get_data()` (bytes) instead of `request.json` ensures
         #    that any whitespace or formatting changes do not alter the signature.
         raw_data = request.get_data()
-        
+        try:
+            body_text = raw_data.decode('utf-8')
+        except UnicodeDecodeError:
+            abort(400, description="Body must be UTF-8")
+
         # The target string matches the agent's signing format: 
         # "METHOD\nPATH\nTIMESTAMP\nNONCE\nBODY"
-        target_str = f"POST\n{request.path}\n{ts}\n{nonce}\n{raw_data.decode('utf-8')}"
+        target_str = f"POST\n{request.path}\n{ts}\n{nonce}\n{body_text}"
         
         valid_signature = False
         for key in active_keys:
@@ -97,6 +101,10 @@ def verify_hmac(f):
             # We would normally trigger handle_failed_auth here, 
             # but for the decorator we simply abort with 401.
             abort(401, description="Invalid cryptographic signature")
+
+        # Anti-replay: checked for every signed route, after the signature.
+        if not is_nonce_valid(nonce, ts):
+            abort(409, description="Duplicate or expired request")
 
         return f(*args, **kwargs)
     return decorated_function
@@ -344,13 +352,19 @@ def create_app():
         app,
         resources={r"/api/*": {"origins": ALLOWED_ORIGINS}},
         supports_credentials=False,
-        methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "x-agent-signature",
+        methods=["GET", "POST", "PUT", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "x-agent-signature",
                        "x-agent-timestamp", "x-agent-nonce"]
     )
 
+    TRUST_CF_HEADER = os.environ.get("TRUST_CF_CONNECTING_IP", "false").lower() == "true"
+
     def get_cf_ip():
-        return request.headers.get("CF-Connecting-IP", get_remote_address())
+        # CF-Connecting-IP is client-controlled unless the app is only
+        # reachable through Cloudflare. Trust it only when told to.
+        if TRUST_CF_HEADER:
+            return request.headers.get("CF-Connecting-IP", get_remote_address())
+        return get_remote_address()
 
     limiter = Limiter(get_cf_ip, app=app, default_limits=["20000 per day", "5000 per hour"])
 
@@ -457,7 +471,14 @@ def create_app():
     # Start cleanup thread
     threading.Thread(target=_cleanup_expired_bans, daemon=True).start()
 
+    AUTO_BLOCK_MODE = os.environ.get("AUTO_BLOCK_MODE", "dry_run").lower()
+
     def block_ip_in_cloudflare(ip):
+        # C-05: never write to the edge by default. In dry_run the proposed
+        # block is only recorded; set AUTO_BLOCK_MODE=enforce to apply it.
+        if AUTO_BLOCK_MODE != "enforce":
+            add_soc_event("INFO", f"[dry-run] Would block {ip} at Cloudflare edge (AUTO_BLOCK_MODE={AUTO_BLOCK_MODE}).")
+            return
         if not CF_API_TOKEN or not CF_ZONE_ID:
             print(f"[SECURITY][WARNING] Would block IP {ip} in Cloudflare, but CF_API_TOKEN/CF_ZONE_ID is not set.")
             return
@@ -636,6 +657,11 @@ def create_app():
     @limiter.limit("30 per minute")
     def api_threat_intel(ip):
         """Real-time IP threat enrichment using Shodan, AbuseIPDB, GreyNoise, OTX, VirusTotal."""
+        import ipaddress
+        try:
+            ip = str(ipaddress.ip_address(ip.strip()))
+        except ValueError:
+            return jsonify({"status": "error", "message": "A valid IPv4 or IPv6 address is required"}), 400
         result = enrich_ip(ip)
         return jsonify({"status": "success", "data": result})
 
@@ -643,6 +669,9 @@ def create_app():
     @limiter.limit("20 per minute")
     def api_cve_lookup(cve_id):
         """Real-time CVE enrichment from NIST NVD."""
+        cve_id = cve_id.strip().upper()
+        if not re.fullmatch(r"CVE-\d{4}-\d{4,7}", cve_id):
+            return jsonify({"status": "error", "message": "Expected an id like CVE-2024-12345"}), 400
         result = enrich_cve(cve_id)
         return jsonify({"status": "success", "data": result})
 
@@ -687,20 +716,15 @@ def create_app():
                     "detail": ev.detail
                 })
                 
-        # Add mock data if empty and querying for powershell/hidden to demonstrate VQL parsing
-        if not results and any(term in ["powershell", "hidden", "encodedcommand"] for term in search_terms):
-            results.append({
-                "timestamp": "2026-05-01 12:00:00",
-                "endpoint": "MOCK-ENDPOINT",
-                "detail": "powershell.exe -w hidden -enc JABzAD0ATgB"
-            })
-            
+        # No synthetic rows: an empty result means no stored event matched.
         if results:
             trigger_alert("WARNING", "threat_hunt", f"VQL Hunt query matched {len(results)} events.")
 
         return jsonify({"status": "success", "results": results[:100]})
 
-    @app.route("/api/agent/events", methods=["POST", "OPTIONS"])
+    @app.route("/api/agent/events", methods=["POST"])
+    @limiter.limit("120 per minute")
+    @verify_hmac
     def api_agent_events():
         if request.method == "OPTIONS":
             return jsonify({}), 200
@@ -723,15 +747,24 @@ def create_app():
         
         # Process the raw telemetry in the correlation engine
 
-        alert = process_event(
-            source="cloudshield-agent",
-            event_type=event_type,
-            detail=detail,
-            ip="noip",
-            hostname=hostname
-        )
-        
-        return jsonify({"status": "success", "correlated_alert": alert}), 200
+        # process_event was never imported here, so every event used to fail
+        # with a NameError after being stored. Correlation also needs Redis;
+        # without it the event is still stored and the gap is reported.
+        try:
+            from services.correlation_engine import process_event
+            alert = process_event(
+                source="cloudshield-agent",
+                event_type=str(event_type),
+                detail=str(detail),
+                ip="noip",
+                hostname=str(hostname)
+            )
+            correlation = "ok"
+        except Exception as exc:
+            _log.warning("Correlation unavailable: %s", exc)
+            alert, correlation = None, "unavailable"
+
+        return jsonify({"status": "success", "correlated_alert": alert, "correlation": correlation}), 200
 
     from flask import Response
 
@@ -750,7 +783,7 @@ def create_app():
 
         return Response(event_stream(), mimetype="text/event-stream")
 
-    from services.auth_service import verify_credentials, generate_token, decode_token
+    from services.auth_service import verify_credentials, generate_token, decode_token, require_role
 
     @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
     @limiter.limit("5 per minute")
@@ -785,6 +818,7 @@ def create_app():
     from services.case_management_service import create_case, get_cases, get_case, update_case
 
     @app.route("/api/cases", methods=["GET", "POST", "OPTIONS"])
+    @require_role("analyst")
     def api_cases():
         if request.method == "OPTIONS":
             return jsonify({}), 200
@@ -793,15 +827,16 @@ def create_app():
             title = body.get("title", "New Investigation")
             desc = body.get("description", "")
             # Assuming analyst user for now
-            case = create_case(title, desc, created_by="analyst")
+            case = create_case(title, desc, created_by=g.identity["sub"])
             return jsonify({"status": "success", "data": case}), 201
         return jsonify({"status": "success", "data": get_cases()})
 
-    @app.route("/api/cases/<case_id>", methods=["GET", "PUT"])
+    @app.route("/api/cases/<case_id>", methods=["GET", "PUT", "OPTIONS"])
+    @require_role("analyst")
     def api_case_detail(case_id):
         if request.method == "PUT":
             body = request.get_json(silent=True) or {}
-            updated = update_case(case_id, body, user="analyst")
+            updated = update_case(case_id, body, user=g.identity["sub"])
             if not updated:
                 return jsonify({"status": "error", "message": "Case not found or invalid update"}), 400
             return jsonify({"status": "success", "data": updated})
@@ -824,8 +859,8 @@ def create_app():
 
         result = detonate_target(target)
         
-        # Correlate Sandbox alert
-        if result.get("status") == "completed" and result.get("iocs"):
+        # Correlate Sandbox alert (never from simulated output)
+        if result.get("status") == "completed" and result.get("iocs") and not result.get("simulated"):
             trigger_alert("HIGH", "sandbox", f"Malicious execution detected in sandbox for target: {target}")
 
         return jsonify({"status": "success", "data": result})
@@ -836,7 +871,7 @@ def create_app():
         limit = min(int(request.args.get("limit", 20)), 50)
         return jsonify({"status": "success", "alerts": get_recent_alerts(limit)})
 
-    @app.route("/api/agent-scan", methods=["POST", "OPTIONS"])
+    @app.route("/api/agent-scan", methods=["POST"])
     @limiter.limit("30 per minute")
     @verify_hmac   # <-- Signature check happens first
     def api_agent_scan():
@@ -849,13 +884,7 @@ def create_app():
         if request.content_length and request.content_length > 512 * 1024:
             return jsonify({"status": "error", "message": "Payload too large"}), 413
 
-        # Anti-Replay Validation
-        # The signature verification already passed, now we check the nonce.
-        ts = request.headers.get("x-agent-timestamp")
-        nonce = request.headers.get("x-agent-nonce")
-        
-        if not is_nonce_valid(nonce, ts):
-            return jsonify({"status": "error", "message": "Duplicate or expired request"}), 409
+        # Anti-replay validation now runs inside @verify_hmac.
 
         try:
             raw_data = request.get_data()
@@ -864,7 +893,7 @@ def create_app():
                 return jsonify({"status": "error", "message": "Invalid JSON mapping"}), 400
 
             agent_id = str(payload.get("agentId", "unknown"))
-            if not re.match(r"^[a-zA-Z0-9\-]{10,50}$", agent_id):
+            if not re.match(r"^[a-zA-Z0-9\-]{3,50}$", agent_id):
                 return jsonify({"status": "error", "message": "Invalid Agent ID format"}), 400
 
             # ── [NEW] OPA Policy Engine Integration ──
@@ -1274,7 +1303,8 @@ def create_app():
             "message": "Agent binary not built. Please run build_agent.ps1 locally."
         }), 404
 
-    @app.route("/api/agent-keys", methods=["GET"])
+    @app.route("/api/agent-keys", methods=["GET", "OPTIONS"])
+    @require_role("admin")
     def api_agent_keys():
         """Return primary API key for display in the Deploy Agent modal."""
         agent_keys_env = os.environ.get("AGENT_KEYS")
@@ -1350,6 +1380,12 @@ def create_app():
         body = request.get_json(silent=True)
         # Auto-fetch AWS if body is empty or not provided
         if not body or not isinstance(body, dict):
+            # Live collection uses cloud credentials, so it needs a signed-in analyst.
+            from services.auth_service import current_identity, ROLE_ORDER
+            ident = current_identity()
+            if not ident or ROLE_ORDER.get(ident.get("role"), -1) < ROLE_ORDER["analyst"]:
+                return jsonify({"status": "error",
+                                "message": "Send a JSON cloud configuration, or sign in as an analyst to scan live AWS."}), 401
             live_config = generate_live_cloud_config()
             if live_config:
                 body = live_config
@@ -1371,10 +1407,13 @@ def create_app():
                           f"Cloud scan: {result['summary']['total']} violations "
                           f"({result['summary']['CRITICAL']} critical).")
 
-        return jsonify({"violations": result.get("violations", [])})
+        return jsonify({"violations": result.get("violations", []),
+                        "coverage": result.get("coverage", {}),
+                        "engine": result.get("engine")})
 
     @app.route("/api/scan/aws", methods=["POST", "OPTIONS"])
     @limiter.limit("5 per minute")
+    @require_role("analyst")
     def api_scan_aws():
         """Explicitly trigger a live AWS scan using local credentials."""
         if request.method == "OPTIONS":
@@ -1545,8 +1584,9 @@ def create_app():
         """Returns the most recent system alerts."""
         return jsonify({"status": "success", "data": alert_service.get_recent_alerts()})
 
-    @app.route("/api/agent/report", methods=["POST", "OPTIONS"])
+    @app.route("/api/agent/report", methods=["POST"])
     @limiter.limit("60 per minute")
+    @verify_hmac
     def api_agent_report():
         """
         Receives advanced agent telemetry including running containers.
@@ -1555,7 +1595,9 @@ def create_app():
             return jsonify({}), 200
             
         data = request.get_json(silent=True) or {}
-        agent_id = data.get("agentId", "unknown")
+        agent_id = str(data.get("agentId", ""))
+        if not re.match(r"^[a-zA-Z0-9\-]{3,50}$", agent_id):
+            return jsonify({"status": "error", "message": "Invalid Agent ID format"}), 400
         
         # We store this in the Persistent DB
         agent = Agent.query.get(agent_id)
@@ -1675,22 +1717,93 @@ def create_app():
         # 6. Timeline & Keys
         try:
             summary["soc_timeline"] = SOC_TIMELINE[:10]
-            keys = os.environ.get("AGENT_KEYS", "").split(',')
-            summary["deploy"]["api_key"] = keys[0].strip() if keys[0] else "N/A"
+            # The agent signing key is a secret: only /api/agent-keys (admin) returns it.
+            summary["deploy"]["api_key"] = "configured" if os.environ.get("AGENT_KEYS") else "not configured"
         except Exception: pass
 
         return jsonify({"status": "success", "data": summary})
 
+    # ══════════════════════════════════════════════════════════════════
+    #  Remediation workflow (C-05): plan -> approve -> execute -> rollback
+    #  Mock executor only. Dry-run by default. No cloud writes.
+    # ══════════════════════════════════════════════════════════════════
+    from services.remediation_workflow import (RemediationService, RemediationError,
+                                               MockExecutor, inventory_from_config)
 
+    def _seed_inventory():
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "bad_aws_config.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        except (OSError, ValueError):
+            cfg = {}
+        cfg.setdefault("security_groups", [{"id": "sg-demo-web", "name": "demo-web",
+                                            "ingress_rules": [{"protocol": "tcp", "port": 22, "cidr": "0.0.0.0/0"},
+                                                              {"protocol": "tcp", "port": 443, "cidr": "10.0.0.0/8"}]}])
+        return inventory_from_config(cfg)
 
+    REMEDIATION = RemediationService(MockExecutor(_seed_inventory()))
+    app.config["REMEDIATION_SERVICE"] = REMEDIATION
 
+    def _rem_error(e):
+        return jsonify({"status": "error", "message": str(e)}), e.code
 
+    @app.route("/api/remediation/inventory", methods=["GET", "OPTIONS"])
+    @require_role("analyst")
+    def api_remediation_inventory():
+        return jsonify({"status": "success", "executor": "mock", "live": False,
+                        "data": REMEDIATION.executor.inventory})
 
+    @app.route("/api/remediation/plans", methods=["GET", "POST", "OPTIONS"])
+    @require_role("analyst")
+    def api_remediation_plans():
+        if request.method == "GET":
+            return jsonify({"status": "success", "data": REMEDIATION.list_plans()})
+        body = request.get_json(silent=True) or {}
+        try:
+            plan = REMEDIATION.create_plan(str(body.get("action", "")), str(body.get("resource_id", "")),
+                                           actor=g.identity["sub"], finding_id=body.get("finding_id"))
+        except RemediationError as e:
+            return _rem_error(e)
+        add_soc_event("INFO", f"Remediation plan {plan['id']} created by {g.identity['sub']} (pending approval).")
+        return jsonify({"status": "success", "data": plan}), 201
 
+    @app.route("/api/remediation/plans/<plan_id>/approve", methods=["POST", "OPTIONS"])
+    @require_role("admin")
+    def api_remediation_approve(plan_id):
+        try:
+            plan = REMEDIATION.approve(plan_id, actor=g.identity["sub"])
+        except RemediationError as e:
+            return _rem_error(e)
+        add_soc_event("INFO", f"Remediation plan {plan_id} approved by {g.identity['sub']}.")
+        return jsonify({"status": "success", "data": plan})
 
+    @app.route("/api/remediation/plans/<plan_id>/execute", methods=["POST", "OPTIONS"])
+    @require_role("admin")
+    def api_remediation_execute(plan_id):
+        body = request.get_json(silent=True) or {}
+        dry_run = body.get("dry_run", True) is not False
+        try:
+            result = REMEDIATION.execute(plan_id, actor=g.identity["sub"], dry_run=dry_run)
+        except RemediationError as e:
+            return _rem_error(e)
+        if not dry_run:
+            add_soc_event("WARNING", f"Remediation plan {plan_id} executed on mock inventory by {g.identity['sub']}: {result['status']}.")
+        return jsonify({"status": "success", "data": result})
+
+    @app.route("/api/remediation/plans/<plan_id>/rollback", methods=["POST", "OPTIONS"])
+    @require_role("admin")
+    def api_remediation_rollback(plan_id):
+        try:
+            plan = REMEDIATION.rollback(plan_id, actor=g.identity["sub"])
+        except RemediationError as e:
+            return _rem_error(e)
+        add_soc_event("WARNING", f"Remediation plan {plan_id} rolled back by {g.identity['sub']}.")
+        return jsonify({"status": "success", "data": plan})
 
     return app
 
 if __name__ == "__main__":
     app = create_app()
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")),
+            debug=os.environ.get("FLASK_DEBUG", "0") == "1")

@@ -69,6 +69,10 @@ def generate_remediations(findings):
             remediations.append(_remediate_correlated(finding))
         else:
             remediations.append(_remediate_generic(finding))
+    # These are suggestions for a human. CloudShield never runs them; changes
+    # go through the approval-gated workflow in services/remediation_workflow.py.
+    for r in remediations:
+        r["execution"] = "manual_review_required"
     return remediations
 
 
