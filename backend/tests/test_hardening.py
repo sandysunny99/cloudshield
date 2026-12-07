@@ -280,10 +280,15 @@ class TestApiHardening(unittest.TestCase):
     def setUpClass(cls):
         cls.client = get_app().test_client()
 
+    _tokens = {}
+
     def login(self, user, pw):
-        r = self.client.post("/api/auth/login", json={"username": user, "password": pw})
-        self.assertEqual(r.status_code, 200, r.get_json())
-        return {"Authorization": "Bearer " + r.get_json()["token"]}
+        # Login is rate limited (5/min), so reuse one token per user.
+        if user not in self._tokens:
+            r = self.client.post("/api/auth/login", json={"username": user, "password": pw})
+            self.assertEqual(r.status_code, 200, r.get_json())
+            self._tokens[user] = r.get_json()["token"]
+        return {"Authorization": "Bearer " + self._tokens[user]}
 
     def test_old_default_password_rejected(self):
         r = self.client.post("/api/auth/login", json={"username": "admin", "password": "password123"})
@@ -342,6 +347,18 @@ class TestApiHardening(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/remediation/plans/{pid}/approve", headers=admin).status_code, 200)
         r = self.client.post(f"/api/remediation/plans/{pid}/execute", headers=admin, json={"dry_run": False})
         self.assertTrue(r.get_json()["data"]["verified"])
+
+    def test_investigation_api(self):
+        self.assertEqual(self.client.post("/api/investigations", json={"use_sample": True}).status_code, 401)
+        analyst = self.login("analyst", "analyst-test-pw")
+        r = self.client.post("/api/investigations", headers=analyst, json={"use_sample": True})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        case = r.get_json()["data"]
+        self.assertEqual(case["stop_reason"], "complete")
+        self.assertGreater(case["summary"]["plans_drafted"], 0)
+        plans = self.client.get("/api/remediation/plans", headers=analyst).get_json()["data"]
+        drafted = [p for p in plans if p["created_by"] == "agent:planner"]
+        self.assertTrue(drafted and all(p["status"] == "pending_approval" for p in drafted))
 
     def test_threat_intel_rejects_non_ip(self):
         self.assertEqual(self.client.get("/api/threat-intel/not-an-ip").status_code, 400)

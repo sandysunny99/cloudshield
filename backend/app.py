@@ -348,6 +348,11 @@ def create_app():
         os.environ.get("ALLOWED_ORIGINS", _cors_default).split(",")
         if o.strip()
     ]
+    # Optional regexes, e.g. for Vercel preview deployments:
+    # ALLOWED_ORIGIN_PATTERNS=^https://cloudshield-vtah-git-[a-z0-9-]+\.vercel\.app$
+    for _pat in os.environ.get("ALLOWED_ORIGIN_PATTERNS", "").split(","):
+        if _pat.strip():
+            ALLOWED_ORIGINS.append(re.compile(_pat.strip()))
     CORS(
         app,
         resources={r"/api/*": {"origins": ALLOWED_ORIGINS}},
@@ -427,9 +432,12 @@ def create_app():
     # ── NEW: Real-Time System Agent Endpoints ──
     NONCE_CACHE = {} # map nonce -> expiry_timestamp
     
-    CF_API_TOKEN = os.environ.get("CF_API_TOKEN")
-    CF_ZONE_ID = os.environ.get("CF_ZONE_ID")
-    CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID")
+    from services import integrations
+    _cf = integrations.cloudflare_credentials()   # CLOUDFLARE_* or legacy CF_* names
+    CF_API_TOKEN = _cf["token"]
+    CF_ZONE_ID = _cf["zone_id"]
+    CF_ACCOUNT_ID = _cf["account_id"]
+    CF_RULES_URL = integrations.cloudflare_access_rules_url()
     SAFE_IPS = [ip.strip() for ip in os.environ.get("SAFE_IPS", "").split(",") if ip.strip()]
 
     def _cleanup_expired_bans():
@@ -443,9 +451,9 @@ def create_app():
                     continue  # Wait for db init
                 
                 for b in expired:
-                    if b.rule_id and CF_API_TOKEN and CF_ZONE_ID:
+                    if b.rule_id and CF_API_TOKEN and CF_RULES_URL:
                         print(f"[SECURITY] Unblocking IP {b.ip} (Ban expired)")
-                        url = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/firewall/access_rules/rules/{b.rule_id}"
+                        url = f"{CF_RULES_URL}/{b.rule_id}"
                         headers = {"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"}
                         try:
                             res = requests.delete(url, headers=headers, timeout=5)
@@ -479,13 +487,13 @@ def create_app():
         if AUTO_BLOCK_MODE != "enforce":
             add_soc_event("INFO", f"[dry-run] Would block {ip} at Cloudflare edge (AUTO_BLOCK_MODE={AUTO_BLOCK_MODE}).")
             return
-        if not CF_API_TOKEN or not CF_ZONE_ID:
-            print(f"[SECURITY][WARNING] Would block IP {ip} in Cloudflare, but CF_API_TOKEN/CF_ZONE_ID is not set.")
+        if not CF_API_TOKEN or not CF_RULES_URL:
+            print(f"[SECURITY][WARNING] Would block IP {ip} in Cloudflare, but Cloudflare credentials are not set.")
             return
 
         def _block_async():
             print(f"[CRITICAL] Initiating async Cloudflare block for IP: {ip}")
-            url = f"https://api.cloudflare.com/client/v4/zones/{CF_ZONE_ID}/firewall/access_rules/rules"
+            url = CF_RULES_URL
             
             headers = {
                 "Authorization": f"Bearer {CF_API_TOKEN}",
@@ -857,6 +865,14 @@ def create_app():
         if not target:
             return jsonify({"status": "error", "message": "target field is required"}), 400
 
+        from services import integrations as _integ
+        if _integ.HASH_RE.match(target):
+            # A hash cannot be detonated; look up reputation evidence instead.
+            rep = _integ.hash_reputation(target)
+            if rep.get("verdict") == "malicious":
+                trigger_alert("HIGH", "hash_reputation", f"Hash {target} flagged by reputation sources.")
+            return jsonify({"status": "success", "data": {"mode": "reputation", **rep,
+                            "processes": [], "network": [], "iocs": [], "target": target}})
         result = detonate_target(target)
         
         # Correlate Sandbox alert (never from simulated output)
@@ -1800,6 +1816,88 @@ def create_app():
             return _rem_error(e)
         add_soc_event("WARNING", f"Remediation plan {plan_id} rolled back by {g.identity['sub']}.")
         return jsonify({"status": "success", "data": plan})
+
+    # ══════════════════════════════════════════════════════════════════
+    #  Investigation agent: bounded, read-only tools, drafts plans only
+    # ══════════════════════════════════════════════════════════════════
+    from agents.investigator import investigate
+    from agents import intel as kev_intel
+
+    INVESTIGATIONS = []
+
+    def _read_inventory_resource(kind, name):
+        inv = REMEDIATION.executor.inventory
+        key = f"{kind}:{name}"
+        if key not in inv:
+            key = next((k for k, v in inv.items() if k.startswith(kind + ":") and v.get("name") == name), None)
+        if not key:
+            return {"found": False}
+        state = inv[key]
+        if kind == "s3_bucket":
+            enc = state.get("encryption") or {}
+            failing = bool(state.get("public")) or enc.get("enabled") is False
+        else:
+            failing = any(r.get("cidr") in ("0.0.0.0/0", "::/0") for r in state.get("ingress_rules", []))
+        return {"found": True, "resource_id": key.split(":", 1)[1], "still_failing": failing}
+
+    def _draft_plan(action, resource_id, finding_id):
+        try:
+            return {"plan": REMEDIATION.create_plan(action, resource_id, actor="agent:planner",
+                                                    finding_id=finding_id)}
+        except RemediationError as e:
+            return {"error": str(e)}
+
+    AGENT_SERVICES = {
+        "evaluate_cloud_config": lambda config: evaluate_cloud_config(config),
+        "scan_container_image": lambda image: scan_container_image(image),
+        "read_inventory_resource": _read_inventory_resource,
+        "draft_remediation_plan": _draft_plan,
+    }
+    app.config["AGENT_SERVICES"] = AGENT_SERVICES
+
+    @app.route("/api/investigations", methods=["GET", "POST", "OPTIONS"])
+    @require_role("analyst")
+    def api_investigations():
+        if request.method == "GET":
+            return jsonify({"status": "success", "data": INVESTIGATIONS[:20]})
+        body = request.get_json(silent=True) or {}
+        cloud_config = body.get("cloud_config")
+        if body.get("use_sample"):
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "bad_aws_config.json")
+            with open(path, encoding="utf-8") as fh:
+                cloud_config = json.load(fh)
+        if cloud_config is not None and not isinstance(cloud_config, dict):
+            return jsonify({"status": "error", "message": "cloud_config must be an object"}), 400
+        if len(json.dumps(body)) > 256 * 1024:
+            return jsonify({"status": "error", "message": "Payload too large"}), 413
+        findings = body.get("container_findings")
+        if findings is not None and not isinstance(findings, list):
+            return jsonify({"status": "error", "message": "container_findings must be a list"}), 400
+        image = str(body.get("image") or "").strip() or None
+        case = investigate(AGENT_SERVICES, objective=str(body.get("objective") or "Assess and prioritise risk")[:200],
+                           cloud_config=cloud_config, image=image, container_findings=findings,
+                           actor=g.identity["sub"])
+        INVESTIGATIONS.insert(0, case)
+        del INVESTIGATIONS[50:]
+        add_soc_event("INFO", f"Investigation {case['id']} finished ({case['stop_reason']}): "
+                              f"{case['summary']['findings']} findings, {case['summary']['plans_drafted']} plan(s) drafted.")
+        return jsonify({"status": "success", "data": case}), 201
+
+    @app.route("/api/integrations/status", methods=["GET", "OPTIONS"])
+    @require_role("analyst")
+    def api_integrations_status():
+        return jsonify({"status": "success", "data": integrations.integration_status()})
+
+    @app.route("/api/intel/hash/<file_hash>", methods=["GET", "OPTIONS"])
+    @limiter.limit("20 per minute")
+    @require_role("analyst")
+    def api_hash_reputation(file_hash):
+        res = integrations.hash_reputation(file_hash.strip())
+        return jsonify({"status": res.get("status"), "data": res}), (400 if res.get("status") == "error" else 200)
+
+    @app.route("/api/intel/kev/status", methods=["GET"])
+    def api_kev_status():
+        return jsonify({"status": "success", "data": kev_intel.kev_status()})
 
     return app
 
