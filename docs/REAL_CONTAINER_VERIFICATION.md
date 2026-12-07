@@ -63,4 +63,37 @@ Imported findings are labelled `imported`.
 
 ## Results
 
-None yet. Record each run here: date (UTC), container and image id (redacted if needed), tool versions, database dates, evidence SHA-256 values, finding counts and limitations.
+Record each run here: date (UTC), container and image id (redacted if needed), tool versions, database dates, evidence SHA-256 values, finding counts and limitations.
+
+### 2026-12-07: `python:3.11-slim` on two Docker 29 engines
+
+Both runs scanned the public image `python:3.11-slim`. Docker gave it the id `sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34`, which is its index digest under the containerd image store. Each run started the container `cs-verify` with `--network none --read-only` and ran `sleep`. The scanners were Trivy 0.73.0, Syft 1.57.2 and Grype 0.121.0, installed by `.github/scripts/install-tools.sh` with checksums verified.
+
+**First run, before the fix (GitHub Actions, run 47840507262, Docker 29.4.2).** REAL-01, 01c, 02, 05, 06 and 07 passed. REAL-03 and REAL-04 failed: Syft was marked `identity_mismatch` and Grype was skipped. Syft and Grype report the image's config digest (`sha256:9d7e0f964ba1…`), not the engine's id. The fix (PR #6) also accepts a report whose manifest digest or repo digests contain the engine's id, and records `identity_via`.
+
+**GitHub Actions, run 47842756078 (Docker 29.4.2), after the fix.** All checks passed.
+
+**InstaBox VM (4 vCPU, 8 GiB, Docker 29.8.2), 2026-12-07 14:34:48Z to 14:35:00Z, after the fix.** All checks passed.
+
+| Check | GitHub Actions | InstaBox |
+| --- | --- | --- |
+| REAL-01 discovery matches `docker ps` | pass (1 of 1) | pass (1 of 1) |
+| REAL-01c no env or labels collected | pass | pass |
+| REAL-02 scan refused before approval | pass (HTTP 403, then 200) | pass (HTTP 403, then 200) |
+| REAL-03 Trivy, Syft, Grype completed | pass (Syft and Grype via repo digest) | pass (Syft and Grype via repo digest) |
+| REAL-04 evidence hash-verified | pass (3 files) | pass (3 files) |
+| REAL-05 findings bound to image and evidence | pass (263, 0 unlinked) | pass (263, 0 unlinked) |
+| REAL-06 investigation, trace intact | pass (43 events, 5 affected, 0 not_affected) | pass (43 events, 5 affected, 0 not_affected) |
+| REAL-07 OpenVEX valid | pass (5 statements) | pass (5 statements) |
+
+Findings by severity, the same in both runs: CONFLICT 107, HIGH 54, MEDIUM 71, LOW 19, NEGLIGIBLE 2, UNKNOWN 10. CONFLICT means Trivy and Grype gave the same finding different severities. Both are kept.
+
+InstaBox databases: Grype built 2026-12-07T06:29:24Z; Trivy updated 2026-12-07T13:03:22Z, downloaded 14:30:53Z. Evidence SHA-256 ids on InstaBox (copied from a terminal screenshot):
+
+- trivy `878f0308610e1b5f73042f0aa3cc369472c9ef0fc553486cde1e1bcc6dfceffc`
+- syft `8ac314c352a683417b4a84dd03988194dc51affbcf3172d3b40f1552e5f1b5a3`
+- grype `2b2c7e16efcc18a964d0b74d6fd48472f831befb534bf64dac3d9cc87d869534`
+
+The GitHub run's evidence and database dates are in its `real-verification-47842756078` artifact (kept 30 days).
+
+Limitations: one public image, scanned in place. Reachability was not analysed. The counts describe this image on this date only and say nothing about scanner accuracy. The 5 `affected` statements cover only the findings the investigation was given (`--max-findings 5`), not all 263.
