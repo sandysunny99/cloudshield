@@ -1801,6 +1801,76 @@ def create_app():
         add_soc_event("WARNING", f"Remediation plan {plan_id} rolled back by {g.identity['sub']}.")
         return jsonify({"status": "success", "data": plan})
 
+    # ══════════════════════════════════════════════════════════════════
+    #  Investigation agent: bounded, read-only tools, drafts plans only
+    # ══════════════════════════════════════════════════════════════════
+    from agents.investigator import investigate
+    from agents import intel as kev_intel
+
+    INVESTIGATIONS = []
+
+    def _read_inventory_resource(kind, name):
+        inv = REMEDIATION.executor.inventory
+        key = f"{kind}:{name}"
+        if key not in inv:
+            key = next((k for k, v in inv.items() if k.startswith(kind + ":") and v.get("name") == name), None)
+        if not key:
+            return {"found": False}
+        state = inv[key]
+        if kind == "s3_bucket":
+            enc = state.get("encryption") or {}
+            failing = bool(state.get("public")) or enc.get("enabled") is False
+        else:
+            failing = any(r.get("cidr") in ("0.0.0.0/0", "::/0") for r in state.get("ingress_rules", []))
+        return {"found": True, "resource_id": key.split(":", 1)[1], "still_failing": failing}
+
+    def _draft_plan(action, resource_id, finding_id):
+        try:
+            return {"plan": REMEDIATION.create_plan(action, resource_id, actor="agent:planner",
+                                                    finding_id=finding_id)}
+        except RemediationError as e:
+            return {"error": str(e)}
+
+    AGENT_SERVICES = {
+        "evaluate_cloud_config": lambda config: evaluate_cloud_config(config),
+        "scan_container_image": lambda image: scan_container_image(image),
+        "read_inventory_resource": _read_inventory_resource,
+        "draft_remediation_plan": _draft_plan,
+    }
+    app.config["AGENT_SERVICES"] = AGENT_SERVICES
+
+    @app.route("/api/investigations", methods=["GET", "POST", "OPTIONS"])
+    @require_role("analyst")
+    def api_investigations():
+        if request.method == "GET":
+            return jsonify({"status": "success", "data": INVESTIGATIONS[:20]})
+        body = request.get_json(silent=True) or {}
+        cloud_config = body.get("cloud_config")
+        if body.get("use_sample"):
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "bad_aws_config.json")
+            with open(path, encoding="utf-8") as fh:
+                cloud_config = json.load(fh)
+        if cloud_config is not None and not isinstance(cloud_config, dict):
+            return jsonify({"status": "error", "message": "cloud_config must be an object"}), 400
+        if len(json.dumps(body)) > 256 * 1024:
+            return jsonify({"status": "error", "message": "Payload too large"}), 413
+        findings = body.get("container_findings")
+        if findings is not None and not isinstance(findings, list):
+            return jsonify({"status": "error", "message": "container_findings must be a list"}), 400
+        image = str(body.get("image") or "").strip() or None
+        case = investigate(AGENT_SERVICES, objective=str(body.get("objective") or "Assess and prioritise risk")[:200],
+                           cloud_config=cloud_config, image=image, container_findings=findings,
+                           actor=g.identity["sub"])
+        INVESTIGATIONS.insert(0, case)
+        del INVESTIGATIONS[50:]
+        add_soc_event("INFO", f"Investigation {case['id']} finished ({case['stop_reason']}): "
+                              f"{case['summary']['findings']} findings, {case['summary']['plans_drafted']} plan(s) drafted.")
+        return jsonify({"status": "success", "data": case}), 201
+
+    @app.route("/api/intel/kev/status", methods=["GET"])
+    def api_kev_status():
+        return jsonify({"status": "success", "data": kev_intel.kev_status()})
+
     return app
 
 if __name__ == "__main__":

@@ -1,0 +1,16 @@
+{
+  "_cloudshield": {
+    "fixture": true,
+    "source": "synthetic test fixture (not CISA data)",
+    "retrieved_at": "2026-12-07T00:00:00Z",
+    "note": "CVE-2099-* ids are fake. Run agents.intel.refresh_kev_snapshot() to load the real CISA KEV feed."
+  },
+  "title": "CloudShield KEV fixture",
+  "catalogVersion": "fixture-1",
+  "vulnerabilities": [
+    {"cveID": "CVE-2099-0001", "vendorProject": "ExampleVendor", "product": "example-httpd",
+     "dateAdded": "2099-01-01", "knownRansomwareCampaignUse": "Unknown"},
+    {"cveID": "CVE-2099-0002", "vendorProject": "ExampleVendor", "product": "example-ssl",
+     "dateAdded": "2099-01-02", "knownRansomwareCampaignUse": "Known"}
+  ]
+}

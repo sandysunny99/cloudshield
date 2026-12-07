@@ -1,0 +1,97 @@
+"""
+Vulnerability intelligence cache (CISA KEV) for the investigation agents.
+
+* Reads a local snapshot only; agents never fetch the network themselves.
+* `refresh_kev_snapshot()` downloads the official CISA feed into the cache
+  file. Run it from a scheduled job or by hand, not from an agent.
+* Every answer carries the snapshot's source, retrieved_at and a `stale`
+  flag, so a missing or old feed is visible instead of reading as "not
+  exploited".
+* The bundled sample snapshot uses synthetic CVE ids (CVE-2099-*) and is
+  marked as a fixture: it is for tests and the demo only.
+"""
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+
+import requests
+
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+_HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE_PATH = os.environ.get("KEV_CACHE_PATH", os.path.join(_HERE, "instance", "kev_cache.json"))
+FIXTURE_PATH = os.path.join(_HERE, "sample_data", "kev_snapshot_fixture.json")
+STALE_AFTER_SECONDS = 3 * 24 * 3600
+
+_loaded = {"path": None, "mtime": None, "data": None}
+
+
+def _load():
+    path = CACHE_PATH if os.path.exists(CACHE_PATH) else FIXTURE_PATH
+    if not os.path.exists(path):
+        return None
+    mtime = os.path.getmtime(path)
+    if _loaded["path"] != path or _loaded["mtime"] != mtime:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        index = {v.get("cveID", "").upper(): v for v in raw.get("vulnerabilities", [])}
+        _loaded.update(path=path, mtime=mtime, data={"meta": raw.get("_cloudshield", {}), "raw": raw, "index": index})
+    return _loaded["data"]
+
+
+def kev_status():
+    data = _load()
+    if not data:
+        return {"available": False, "stale": True, "source": None, "retrieved_at": None, "count": 0}
+    meta = data["meta"]
+    retrieved = meta.get("retrieved_at")
+    age = None
+    if retrieved:
+        try:
+            age = time.time() - datetime.fromisoformat(retrieved.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            age = None
+    return {
+        "available": True,
+        "fixture": bool(meta.get("fixture")),
+        "source": meta.get("source", KEV_URL),
+        "catalog_version": data["raw"].get("catalogVersion"),
+        "retrieved_at": retrieved,
+        "stale": age is None or age > STALE_AFTER_SECONDS,
+        "count": len(data["index"]),
+    }
+
+
+def lookup_kev(cve_ids):
+    """Return KEV matches for exact CVE ids. Never infers a match by product name."""
+    data = _load()
+    status = kev_status()
+    matches = {}
+    if data:
+        for cve in cve_ids:
+            entry = data["index"].get(str(cve).upper())
+            if entry:
+                matches[str(cve).upper()] = {
+                    "vendor": entry.get("vendorProject"), "product": entry.get("product"),
+                    "date_added": entry.get("dateAdded"),
+                    "known_ransomware": entry.get("knownRansomwareCampaignUse"),
+                }
+    return {"matches": matches, "checked": len(cve_ids), "feed": status}
+
+
+def refresh_kev_snapshot(timeout=20):
+    """Download the official KEV feed into the local cache (operator action)."""
+    resp = requests.get(KEV_URL, timeout=timeout)
+    resp.raise_for_status()
+    raw = resp.json()
+    if not isinstance(raw.get("vulnerabilities"), list):
+        raise ValueError("Unexpected KEV schema")
+    raw["_cloudshield"] = {"source": KEV_URL, "fixture": False,
+                           "retrieved_at": datetime.now(timezone.utc).isoformat()}
+    os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+    tmp = CACHE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(raw, fh)
+    os.replace(tmp, CACHE_PATH)
+    return kev_status()
