@@ -1,7 +1,9 @@
 """
 Persistence for the vulnerability pipeline.
 
-A small JSON-file store (one process, guarded by a lock). Raw scanner output
+A small JSON-file store. Gunicorn runs several worker processes, so every call
+takes a file lock (where the platform has fcntl) and reloads store.json when
+another process changed it; batch() groups many writes into one save. Raw scanner output
 is kept byte-for-byte under evidence/<sha256>.json so every finding can be
 traced to the document it came from. The folder is set by VULNPIPE_DIR and is
 git-ignored: real evidence never goes into the repository.
@@ -12,11 +14,21 @@ import hashlib
 import json
 import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
+
+try:
+    import fcntl
+except ImportError:  # Windows: one process only
+    fcntl = None
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _LOCK = threading.RLock()
 _DB = None
+_STAMP = None      # (mtime_ns, size) of store.json when _DB was loaded or saved
+_DEPTH = 0         # nesting of _locked(); the file lock is held while > 0
+_DIRTY = False
+_LOCK_FH = None
 _COLLECTIONS = ("assets", "images", "evidence", "scan_runs", "findings", "cases", "vex", "advisories")
 
 
@@ -32,9 +44,19 @@ def _db_path():
     return os.path.join(base_dir(), "store.json")
 
 
+def _stat():
+    try:
+        st = os.stat(_db_path())
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _load():
-    global _DB
-    if _DB is None:
+    """Return the in-memory store, reloading it if another process saved since."""
+    global _DB, _STAMP
+    stamp = _stat()
+    if _DB is None or stamp != _STAMP:
         _DB = {c: {} for c in _COLLECTIONS}
         try:
             with open(_db_path(), encoding="utf-8") as fh:
@@ -43,43 +65,79 @@ def _load():
                 _DB[c].update(saved.get(c, {}))
         except (OSError, ValueError):
             pass
+        _STAMP = stamp
     return _DB
 
 
 def _save():
+    global _STAMP
     os.makedirs(base_dir(), exist_ok=True)
     tmp = _db_path() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(_DB, fh, default=str)
     os.replace(tmp, _db_path())
+    _STAMP = _stat()
+
+
+@contextmanager
+def _locked():
+    """Thread lock plus, at the outermost level, an exclusive lock on store.lock."""
+    global _DEPTH, _DIRTY, _LOCK_FH
+    with _LOCK:
+        if _DEPTH == 0 and fcntl is not None:
+            os.makedirs(base_dir(), exist_ok=True)
+            _LOCK_FH = open(os.path.join(base_dir(), "store.lock"), "a")
+            fcntl.flock(_LOCK_FH, fcntl.LOCK_EX)
+        _DEPTH += 1
+        try:
+            yield _load()
+        finally:
+            _DEPTH -= 1
+            if _DEPTH == 0:
+                try:
+                    if _DIRTY:
+                        _save()
+                finally:
+                    _DIRTY = False
+                    if _LOCK_FH is not None:
+                        fcntl.flock(_LOCK_FH, fcntl.LOCK_UN)
+                        _LOCK_FH.close()
+                        _LOCK_FH = None
+
+
+@contextmanager
+def batch():
+    """Group several put() calls into one locked read-modify-write and one save."""
+    with _locked():
+        yield
 
 
 def reset(path=None):
     """Tests: point the store at an empty folder."""
-    global _DB
+    global _DB, _STAMP
     with _LOCK:
         if path:
             os.environ["VULNPIPE_DIR"] = path
-        _DB = None
+        _DB, _STAMP = None, None
         _load()
 
 
 def put(collection, key, value):
-    with _LOCK:
-        _load()[collection][key] = copy.deepcopy(value)
-        _save()
+    global _DIRTY
+    with _locked() as db:
+        db[collection][key] = copy.deepcopy(value)
+        _DIRTY = True
         return value
 
 
 def get(collection, key):
-    with _LOCK:
-        v = _load()[collection].get(key)
-        return copy.deepcopy(v)
+    with _locked() as db:
+        return copy.deepcopy(db[collection].get(key))
 
 
 def all_items(collection):
-    with _LOCK:
-        return copy.deepcopy(list(_load()[collection].values()))
+    with _locked() as db:
+        return copy.deepcopy(list(db[collection].values()))
 
 
 def all_findings():
