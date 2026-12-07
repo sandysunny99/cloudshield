@@ -1,0 +1,114 @@
+name: CI
+
+# Three jobs:
+#   tests        - the backend unit tests (synthetic fixtures only)
+#   policy       - the Rego tool policy under real OPA, compared with the Python copy
+#   real-scan    - checks REAL-01 to REAL-07 against a real Docker engine and real
+#                  Trivy, Syft and Grype, on one public image started for the purpose
+#
+# real-scan runs on GitHub's hosted runner by default. To use another runner (for
+# example InstaBox's `instabox-medium`), set the repository variable SCAN_RUNNER.
+# It never runs for pull requests, so code from a fork cannot reach that runner.
+
+on:
+  push:
+    branches: ["main", "claude/**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Public image to verify (pin it by digest for a repeatable run)"
+        required: false
+        default: "python:3.11-slim"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt pytest
+      - name: Unit tests
+        working-directory: backend
+        run: python -m pytest tests/ -q
+
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install OPA (pinned, checksum verified)
+        run: .github/scripts/install-tools.sh opa
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt pytest
+      - name: Rego policy matches the Python policy
+        working-directory: backend
+        env:
+          REQUIRE_OPA: "1"
+        run: python -m pytest tests/test_policy_parity.py -v
+
+  real-scan:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ vars.SCAN_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    env:
+      IMAGE: ${{ github.event.inputs.image || 'python:3.11-slim' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install Trivy, Syft and Grype (pinned, checksum verified)
+        run: .github/scripts/install-tools.sh scanners
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+      - name: Update scanner databases
+        run: |
+          trivy image --download-db-only --quiet
+          grype db update
+      - name: Start the container to verify (no network, read-only root)
+        run: |
+          docker pull "$IMAGE"
+          docker run -d --name cs-verify --network none --read-only "$IMAGE" sleep 2400
+          docker ps --no-trunc
+      - name: Run checks REAL-01 to REAL-07
+        run: python backend/scripts/real_verify.py --container cs-verify --out verification
+      - name: Summary
+        if: always()
+        run: cat verification/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Remove the container
+        if: always()
+        run: docker rm -f cs-verify || true
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-verification-${{ github.run_id }}
+          path: verification/
+          retention-days: 30

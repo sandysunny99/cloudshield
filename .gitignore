@@ -35,3 +35,7 @@ frontend/dist/
 # CloudShield runtime evidence and caches (never commit)
 backend/instance/vulnpipe/
 backend/instance/kev_cache.json
+
+# Real verification output and CI tool downloads
+verification/
+.tools/
