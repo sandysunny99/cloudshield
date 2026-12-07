@@ -8,7 +8,7 @@ Vulnerability intelligence cache (CISA KEV) for the investigation agents.
   flag, so a missing or old feed is visible instead of reading as "not
   exploited".
 * The bundled sample snapshot uses synthetic CVE ids (CVE-2099-*) and is
-  marked as a fixture: it is for tests and the demo only.
+  marked as a fixture: it is for tests only (KEV_ALLOW_FIXTURE=1).
 """
 
 import json
@@ -25,10 +25,18 @@ FIXTURE_PATH = os.path.join(_HERE, "sample_data", "kev_snapshot_fixture.json")
 STALE_AFTER_SECONDS = 3 * 24 * 3600
 
 _loaded = {"path": None, "mtime": None, "data": None}
+_last_refresh = {"at": 0.0, "error": None}
 
 
 def _load():
-    path = CACHE_PATH if os.path.exists(CACHE_PATH) else FIXTURE_PATH
+    # The synthetic fixture is for tests only (KEV_ALLOW_FIXTURE=1). Without a
+    # downloaded cache the feed is reported unavailable, never faked.
+    if os.path.exists(CACHE_PATH):
+        path = CACHE_PATH
+    elif os.environ.get("KEV_ALLOW_FIXTURE") == "1":
+        path = FIXTURE_PATH
+    else:
+        return None
     if not os.path.exists(path):
         return None
     mtime = os.path.getmtime(path)
@@ -95,3 +103,22 @@ def refresh_kev_snapshot(timeout=20):
         json.dump(raw, fh)
     os.replace(tmp, CACHE_PATH)
     return kev_status()
+
+
+def ensure_fresh(timeout=20):
+    """Refresh the cache when missing or stale. On failure keep what exists and
+    report it as stale or unavailable."""
+    st = kev_status()
+    if st.get("available") and not st.get("stale") and not st.get("fixture"):
+        return st
+    if time.time() - _last_refresh["at"] < 600:  # at most one refresh attempt per 10 minutes
+        st["refresh_error"] = _last_refresh.get("error")
+        return st
+    _last_refresh["at"] = time.time()
+    _last_refresh["error"] = None
+    try:
+        return refresh_kev_snapshot(timeout=timeout)
+    except Exception as exc:  # network, HTTP or schema error
+        st = kev_status()
+        st["refresh_error"] = _last_refresh["error"] = type(exc).__name__
+        return st

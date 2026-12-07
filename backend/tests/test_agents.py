@@ -8,6 +8,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("KEV_ALLOW_FIXTURE", "1")  # synthetic KEV feed, tests only
 
 from agents.broker import ToolBroker, ToolDenied  # noqa: E402
 from agents.investigator import investigate  # noqa: E402

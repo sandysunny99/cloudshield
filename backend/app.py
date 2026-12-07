@@ -1098,6 +1098,10 @@ def create_app():
         res = integrations.hash_reputation(file_hash.strip())
         return jsonify({"status": res.get("status"), "data": res}), (400 if res.get("status") == "error" else 200)
 
+    # Real-data vulnerability pipeline (Docker discovery, scanners, LangGraph, VEX)
+    from vulnpipe.api import bp as vuln_bp
+    app.register_blueprint(vuln_bp)
+
     @app.route("/api/intel/kev/status", methods=["GET"])
     def api_kev_status():
         return jsonify({"status": "success", "data": kev_intel.kev_status()})

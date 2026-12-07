@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("KEV_ALLOW_FIXTURE", "1")  # synthetic KEV feed, tests only
 
 # Environment must be set before the app and auth modules are imported.
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
