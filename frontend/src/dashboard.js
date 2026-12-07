@@ -1,6 +1,8 @@
 /* CloudShield Dashboard v3 — SaaS Production */
 
 const API_BASE = window.location.origin.includes('localhost') ? 'http://localhost:5000' : 'https://cloudshield-tya3.onrender.com';
+import { initSecureUI } from './secure.js';
+initSecureUI(API_BASE);
 
 // ── Severity / Source colours ──
 const SEVERITY_COLORS = { CRITICAL:'#ef4444', HIGH:'#f97316', MEDIUM:'#eab308', LOW:'#22c55e' };
@@ -1084,7 +1086,8 @@ async function fetchDashboardHub(isSilent = false) {
         // 4. Update Alerts & Keys
         if (data.alerts) updateAlertsUI(data.alerts);
         if (data.deploy) {
-            _deployApiKey = data.deploy.api_key;
+            // The summary only says whether a key is configured; the key itself
+            // is fetched by an admin in the Deploy Agent dialog.
             _deployDownloadUrl = data.deploy.download_url;
         }
 
@@ -1170,20 +1173,20 @@ window.openDeployModal = async function() {
     modal.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
 
-    // Fetch API key info from backend
+    // The signing key is a secret: only a signed-in admin can read it.
+    _deployDownloadUrl = `${API_BASE}/api/download-agent`;
+    _deployApiKey = '<sign in as admin to reveal>';
     try {
-        const res = await fetch(`${API_BASE}/api/agent-keys`);
-        const data = await res.json();
-        if (data.status === 'success') {
-            _deployApiKey = data.api_key || 'N/A';
-            _deployDownloadUrl = data.download_url || `${API_BASE}/api/download-agent`;
-        } else {
-            _deployApiKey = 'default-agent-key-123';
-            _deployDownloadUrl = `${API_BASE}/api/download-agent`;
+        const res = await window.CS.authFetch(`${API_BASE}/api/agent-keys`);
+        if (res.ok) {
+            const data = await res.json();
+            _deployApiKey = data.api_key;
+            _deployDownloadUrl = data.download_url || _deployDownloadUrl;
+        } else if (res.status === 401 || res.status === 403) {
+            window.CS.promptSignIn('Sign in as an admin to reveal the agent key.', () => window.openDeployModal());
         }
     } catch {
-        _deployApiKey = 'default-agent-key-123';
-        _deployDownloadUrl = `${API_BASE}/api/download-agent`;
+        _deployApiKey = '<unavailable>';
     }
 
     // Populate UI
@@ -1271,7 +1274,7 @@ window.runContainerScan = async function() {
 
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Scanning...';
-    resultEl.innerHTML = '<div class="container-scanning"><span class="spinner"></span> Running Trivy scan on <strong>' + image + '</strong>... this may take 30-60s for first pull.</div>';
+    resultEl.innerHTML = '<div class="container-scanning"><span class="spinner"></span> Running Trivy scan on <strong>' + escapeHtml(image) + '</strong>... this may take 30-60s for first pull.</div>';
 
     try {
         const res = await fetch(`${API_BASE}/api/scan/container`, {
@@ -1300,8 +1303,13 @@ window.runContainerScan = async function() {
             
             console.log("Findings sent to AI:", findingsList);
             runAIAnalysis(findingsList);
+        } else if (json?.data?.engine === 'osv-name-only') {
+            const n = (json.data.unverified_advisories || []).length;
+            resultEl.innerHTML = `<div class="notice notice-warn"><strong>Image not scanned.</strong> Trivy is not available on the server, so installed package versions could not be read. OSV.dev lists ${n} advisories for this package name, but none were matched to this image, so they are not shown as findings.</div>`;
+        } else if (json?.status !== 'completed') {
+            resultEl.innerHTML = `<div class="notice notice-error"><strong>Scan failed.</strong> ${escapeHtml(json?.data?.message || json?.message || 'Unknown error')}</div>`;
         } else {
-            resultEl.innerHTML = `<div class="container-scan-error">✅ No vulnerabilities found</div>`;
+            resultEl.innerHTML = `<div class="notice">No vulnerabilities found in ${escapeHtml(image)}.</div>`;
         }
 
     } catch(e) {
@@ -1325,10 +1333,10 @@ function renderContainerScanResult(data, container, extraHtml = '') {
 
     const topVulns = vulns.slice(0, 20).map(v => `
         <tr>
-            <td><code style="color:var(--accent-blue);font-size:0.75rem;">${v.id}</code></td>
-            <td>${v.pkg}</td>
-            <td><span class="badge badge-${v.severity.toLowerCase()}">${v.severity}</span></td>
-            <td style="max-width:250px;font-size:0.8rem;">${(v.title||'').slice(0,80)}</td>
+            <td><code style="font-size:0.75rem;">${escapeHtml(v.id)}</code></td>
+            <td>${escapeHtml(v.pkg)}</td>
+            <td><span class="badge badge-${escapeHtml((v.severity||'low').toLowerCase())}">${escapeHtml(v.severity)}</span></td>
+            <td style="max-width:250px;font-size:0.8rem;">${escapeHtml((v.title||'').slice(0,80))}</td>
             <td style="font-size:0.78rem;color:${v.fixed_version === 'Not fixed' ? 'var(--color-critical)' : 'var(--color-low)'};">${v.fixed_version}</td>
         </tr>`).join('');
 
@@ -1336,7 +1344,7 @@ function renderContainerScanResult(data, container, extraHtml = '') {
         ${extraHtml}
         <div class="container-scan-summary">
             <div class="cs-meta">
-                <strong>${data.artifact_name || data.scan_target}</strong>
+                <strong>${escapeHtml(data.artifact_name || data.scan_target)}</strong>
                 <span style="color:var(--text-muted);font-size:0.78rem;">Scanned at ${data.scanned_at || ''}</span>
             </div>
             <div class="cs-badges">
@@ -1630,8 +1638,14 @@ window.detonateSandbox = async function() {
             document.getElementById("sandbox-process-tree").innerHTML = processes;
             document.getElementById("sandbox-network").innerHTML = network;
             document.getElementById("sandbox-iocs").innerHTML = iocs || "<div>Target: " + escapeHtml(data.data.target) + "</div>";
-            showToast("Detonation complete. IOCs extracted.", "success");
-            addSocEvent("WARNING", "Sandbox Detonation Completed for: " + target);
+            if (data.data.simulated) {
+                document.getElementById("sandbox-process-tree").insertAdjacentHTML("afterbegin",
+                    "<div class='notice notice-warn'><strong>Simulated output.</strong> " + escapeHtml(data.data.notice || "Docker is not available; nothing was executed.") + "</div>");
+                showToast("Sandbox unavailable: showing simulated demo output", "warning");
+            } else {
+                showToast("Detonation complete.", "success");
+                addSocEvent("WARNING", "Sandbox detonation completed for: " + target);
+            }
         } else {
             showToast("Sandbox failed: " + data.message, "error");
         }
@@ -1656,7 +1670,7 @@ window.runThreatHunt = async function() {
     const q = document.getElementById("vql-query").value;
     
     document.getElementById("hunt-results").style.display = "block";
-    document.getElementById("hunt-results").innerHTML = "<div style='padding:1rem;color:var(--color-high)'>Dispatching Query to OpenSearch/Velociraptor...</div>";
+    document.getElementById("hunt-results").innerHTML = "<div style='padding:1rem;color:var(--text-secondary)'>Searching stored agent events...</div>";
     
     try {
         const res = await fetch(`${API_BASE}/api/hunt`, {
@@ -2026,17 +2040,17 @@ window.renderContainerScanResult = function(data, container) {
 
     const topVulns = vulns.slice(0, 20).map(v => `
         <tr>
-            <td><code style="color:var(--accent-blue);font-size:0.75rem;">${v.id}</code></td>
-            <td>${v.pkg}</td>
-            <td><span class="badge badge-${v.severity.toLowerCase()}">${v.severity}</span></td>
-            <td style="max-width:250px;font-size:0.8rem;">${(v.title||'').slice(0,80)}</td>
+            <td><code style="font-size:0.75rem;">${escapeHtml(v.id)}</code></td>
+            <td>${escapeHtml(v.pkg)}</td>
+            <td><span class="badge badge-${escapeHtml((v.severity||'low').toLowerCase())}">${escapeHtml(v.severity)}</span></td>
+            <td style="max-width:250px;font-size:0.8rem;">${escapeHtml((v.title||'').slice(0,80))}</td>
             <td style="font-size:0.78rem;color:${v.fixed_version === 'Not fixed' ? 'var(--color-critical)' : 'var(--color-low)'};">${v.fixed_version}</td>
         </tr>`).join('');
 
     container.innerHTML = `
         <div class="container-scan-summary">
             <div class="cs-meta">
-                <strong>${data.artifact_name || data.scan_target}</strong>
+                <strong>${escapeHtml(data.artifact_name || data.scan_target)}</strong>
                 <span style="color:var(--text-muted);font-size:0.78rem;">Scanned at ${data.scanned_at || ''}</span>
             </div>
             <div class="cs-badges">
