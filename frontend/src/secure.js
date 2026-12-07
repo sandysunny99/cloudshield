@@ -131,15 +131,16 @@ async function loadRemediation() {
             authFetch(`${API}/api/remediation/plans`),
         ]);
         if (!invRes.ok || !planRes.ok) throw new Error(`Server returned ${invRes.status}/${planRes.status}`);
-        const inv = (await invRes.json()).data || {};
+        const invJson = await invRes.json();
+        const inv = invJson.data || {};
         const plans = (await planRes.json()).data || [];
-        renderRemediation(inv, plans);
+        renderRemediation(inv, plans, invJson);
     } catch (err) {
         body.innerHTML = `<div class="notice notice-error"><strong>Could not load plans.</strong> ${esc(err.message)}</div>`;
     }
 }
 
-function renderRemediation(inv, plans) {
+function renderRemediation(inv, plans, meta = {}) {
     const user = currentUser();
     const isAdmin = user && user.role === 'admin';
     const rows = Object.entries(inv).map(([key, state]) => {
@@ -170,11 +171,14 @@ function renderRemediation(inv, plans) {
     }).join('');
 
     panelBody().innerHTML = `
-        <div class="notice">Changes apply only to a mock inventory. CloudShield has no cloud write access.
+        <div class="notice">Changes apply only to an in-memory copy of the last live AWS collection. CloudShield has no cloud write access.
             A plan needs approval from an admin other than its author, and real execution re-checks that the resource has not changed.</div>
-        <h3 class="sub-title">Mock inventory</h3>
+        <h3 class="sub-title">Rehearsal copy of live inventory</h3>
+        <p class="muted small">${meta.source === 'not_connected'
+            ? 'AWS not connected: no live collection yet. Run a live AWS scan (Cloud Security) to load resources.'
+            : `Collected read-only at ${esc(meta.collected_at || '')}`}</p>
         <table class="data-table"><thead><tr><th>Type</th><th>Resource</th><th>Current state</th><th></th></tr></thead>
-            <tbody>${rows || '<tr><td colspan="4" class="muted">No resources.</td></tr>'}</tbody></table>
+            <tbody>${rows || '<tr><td colspan="4" class="muted">No resources collected.</td></tr>'}</tbody></table>
         <h3 class="sub-title">Plans</h3>
         <table class="data-table"><thead><tr><th>Plan</th><th>Change</th><th>Status</th><th>Author → approver</th><th></th></tr></thead>
             <tbody>${planRows || '<tr><td colspan="5" class="muted">No plans yet. Pick a change above to draft one.</td></tr>'}</tbody></table>
@@ -232,8 +236,13 @@ async function loadInvestigations(runSample = false) {
         if (runSample) {
             const r = await authFetch(`${API}/api/investigations`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ use_sample: true, objective: 'Assess the sample AWS configuration' }),
+                body: JSON.stringify({ objective: 'Assess the last live AWS collection' }),
             });
+            if (r.status === 409) {
+                const j = await r.json().catch(() => ({}));
+                body.innerHTML = `<div class="notice">${esc(j.message || 'No live data to investigate yet.')}</div>`;
+                return;
+            }
             if (!r.ok) throw new Error(`Server returned ${r.status}`);
             latest = (await r.json()).data;
         } else {
@@ -264,7 +273,7 @@ function renderIntegrations(st) {
 function renderInvestigation(c, integ) {
     const body = document.getElementById('investigations-body');
     const head = `<div class="inv-toolbar">
-            <button class="btn btn-primary" id="inv-run">Investigate sample AWS config</button>
+            <button class="btn btn-primary" id="inv-run">Investigate last live AWS collection</button>
             <span class="muted small">Read-only tools. The agent can draft fixes but cannot approve or apply them.</span>
         </div>${renderIntegrations(integ)}`;
     if (!c) {

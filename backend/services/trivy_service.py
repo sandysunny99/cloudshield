@@ -58,7 +58,7 @@ def scan_container_image(image_name: str) -> dict:
             return result
         logger.warning("Trivy CLI failed, trying OSV fallback: %s", result.get("message"))
 
-    # Strategy 3: OSV.dev API fallback (always available, free)
+    # No scanner: report it, never guess.
     return _scan_via_osv_fallback(image_name, started_at)
 
 
@@ -106,130 +106,20 @@ def _scan_via_trivy_cli(image_name: str, started_at: str) -> dict:
 
 
 def _scan_via_osv_fallback(image_name: str, started_at: str) -> dict:
-    """
-    Fallback: Query OSV.dev (Google's open-source vulnerability database)
-    for known CVEs in common base images. Free, no API key.
-    """
-    # Extract the package ecosystem from the image name
-    base_name = image_name.split(":")[0].split("/")[-1]  # e.g. "nginx" from "nginx:latest"
-    tag = image_name.split(":")[-1] if ":" in image_name else "latest"
-
-    # Map common Docker images to their OS packages for OSV lookup
-    ecosystem_map = {
-        "nginx": ("Debian", "nginx"),
-        "node": ("npm", "node"),
-        "python": ("PyPI", "pip"),
-        "ubuntu": ("Debian", "dpkg"),
-        "alpine": ("Alpine", "apk"),
-        "postgres": ("Debian", "postgresql"),
-        "redis": ("Debian", "redis-server"),
-        "mongo": ("Debian", "mongodb"),
-        "httpd": ("Debian", "apache2"),
-        "mysql": ("Debian", "mysql-server"),
-        "golang": ("Go", "stdlib"),
-        "ruby": ("RubyGems", "bundler"),
-        "php": ("Debian", "php"),
-        "openjdk": ("Debian", "openjdk-17-jdk"),
-    }
-
-    ecosystem, pkg = ecosystem_map.get(base_name, ("Debian", base_name))
-
-    vulns = []
-    sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
-
-    try:
-        # Query OSV.dev
-        r = requests.post(
-            "https://api.osv.dev/v1/query",
-            json={"package": {"name": pkg, "ecosystem": ecosystem}},
-            timeout=10
-        )
-        if r.status_code == 200:
-            osv_vulns = r.json().get("vulns", [])
-            for v in osv_vulns[:100]:  # cap at 100
-                # Determine severity from CVSS or database_specific
-                severity = "UNKNOWN"
-                cvss_score = 0
-                for sev_entry in v.get("severity", []):
-                    if sev_entry.get("type") == "CVSS_V3":
-                        try:
-                            score_str = sev_entry.get("score", "")
-                            # Parse CVSS vector to extract base score
-                            import re as _re
-                            cvss_score = float(score_str) if score_str.replace(".", "").isdigit() else 0
-                        except Exception:
-                            pass
-
-                # Map database_specific severity
-                db_sev = v.get("database_specific", {}).get("severity", "").upper()
-                if db_sev in sev_counts:
-                    severity = db_sev
-                elif cvss_score >= 9.0:
-                    severity = "CRITICAL"
-                elif cvss_score >= 7.0:
-                    severity = "HIGH"
-                elif cvss_score >= 4.0:
-                    severity = "MEDIUM"
-                elif cvss_score > 0:
-                    severity = "LOW"
-
-                sev_counts[severity] = sev_counts.get(severity, 0) + 1
-
-                # Get affected version ranges
-                fixed_version = "Not fixed"
-                for affected in v.get("affected", []):
-                    for rng in affected.get("ranges", []):
-                        for evt in rng.get("events", []):
-                            if "fixed" in evt:
-                                fixed_version = evt["fixed"]
-                                break
-
-                vulns.append({
-                    "id": v.get("id", v.get("aliases", ["UNKNOWN"])[0] if v.get("aliases") else "UNKNOWN"),
-                    "pkg": pkg,
-                    "installed_version": tag,
-                    "fixed_version": fixed_version,
-                    "severity": severity,
-                    "title": v.get("summary", "Vulnerability")[:200],
-                    "description": v.get("details", "")[:500],
-                    "references": [ref.get("url") for ref in v.get("references", [])[:3]],
-                    "cvss": {"v3_score": cvss_score} if cvss_score > 0 else {},
-                    "target": image_name,
-                    "class": "os-pkgs",
-                    "type": ecosystem.lower(),
-                    "source": "osv.dev",
-                    "scan_target": image_name
-                })
-
-    except Exception as e:
-        logger.warning("OSV.dev fallback failed: %s", e)
-
-    # Sort by severity
-    sev_order = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
-    vulns.sort(key=lambda v: sev_order.get(v["severity"], 0), reverse=True)
-    for v in vulns:
-        v["version_matched"] = False
-        v["confidence"] = "low"
-
-    # C-03: this fallback queries OSV by package *name* only. It cannot read
-    # the image's installed package versions, so these advisories are NOT
-    # findings for this image. They are returned separately and never counted
-    # as vulnerabilities or fed into risk scoring.
+    """No scanner available: say so. Guessing packages from an image name
+    (the old OSV fallback) produced advisories that were never matched to the
+    image, so it was removed under the real-data contract."""
     return {
-        "status": "completed",
+        "status": "scanner_unavailable",
         "scan_target": image_name,
         "scanned_at": started_at,
-        "engine": "osv-name-only",
+        "engine": "none",
         "artifact_name": image_name,
         "artifact_type": "container_image",
         "vulnerabilities": [],
-        "unverified_advisories": vulns[:200],
-        "coverage": {"version_matched": False,
-                     "reason": "Trivy is not available, so installed package versions were not read."},
-        "summary": {"total": 0, "critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0,
-                    "unverified_advisories": len(vulns)},
-        "message": (f"Image not scanned: Trivy is unavailable. {len(vulns)} advisories exist for the "
-                    f"'{pkg}' package name on OSV.dev, but none were matched to this image's versions."),
+        "coverage": {"version_matched": False, "reason": "Trivy is not installed or reachable on this server."},
+        "summary": {"total": None, "critical": None, "high": None, "medium": None, "low": None},
+        "message": "Image not scanned: Trivy is not available on this server. Zero findings are not implied.",
     }
 
 

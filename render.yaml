@@ -9,8 +9,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.0
-      - key: AGENT_KEYS
-        sync: false   # set in the Render dashboard; never commit the key
       - key: JWT_SECRET
         generateValue: true
       - key: CLOUDSHIELD_ADMIN_PASSWORD_HASH

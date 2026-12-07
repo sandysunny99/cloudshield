@@ -17,7 +17,6 @@ let severityBarChart = null, sourceDoughnutChart = null,
 // ── Live data buffers (for mini-charts, status bar) ──
 const ATTACK_RATE_HISTORY = [];   // {time, rate}
 const RISK_TREND_HISTORY  = [];   // {time, score}
-let lastAgentsData  = null;
 let lastMetricsData = null;
 let currentFleetSort = 'risk';
 
@@ -33,7 +32,7 @@ function renderSocTimeline() {
     const el = document.getElementById('soc-timeline-list');
     if (!el) return;
     if (!SOC_EVENTS.length) {
-        el.innerHTML = '<div class="soc-empty">No events recorded. System nominal.</div>';
+        el.innerHTML = '<div class="soc-empty">No events recorded yet.</div>';
         return;
     }
     const colors = { CRITICAL:'var(--color-critical)', WARNING:'var(--color-medium)', INFO:'var(--color-low)' };
@@ -63,37 +62,21 @@ function showToast(message, type = 'info') {
 
 // ── Status Bar ──
 function updateStatusBar() {
-    const agents  = lastAgentsData  || [];
-    const metrics = lastMetricsData || {};
-    const online  = agents.filter(a => a.connection_status === 'online').length;
-    const threats = (metrics.total_blocked || 0) + (metrics.total_attack_ips || 0);
-
+    const v = window.CS_VULN_SUMMARY || null;
     const sbStatus = document.getElementById('sb-system-status');
-    const sbAgents = document.getElementById('sb-agent-count');
+    const sbAssets = document.getElementById('sb-agent-count');
     const sbThreats = document.getElementById('sb-threat-count');
     const sbUpdated = document.getElementById('sb-last-updated');
-    const bar = document.getElementById('global-status-bar');
-
-    if (sbAgents)  sbAgents.textContent  = agents.length ? `${online}/${agents.length}` : '0/0';
-    if (sbThreats) sbThreats.textContent = threats || 0;
+    if (sbAssets)  sbAssets.textContent  = v ? String(v.assets) : '—';
+    if (sbThreats) sbThreats.textContent = v ? String(v.findings) : '—';
     if (sbUpdated) sbUpdated.textContent = new Date().toLocaleTimeString();
-
     if (sbStatus) {
-        if (threats > 0) {
-            sbStatus.textContent = '🔴 Threats Detected';
-            sbStatus.style.color = 'var(--color-critical)';
-            if (bar) bar.style.borderBottomColor = 'rgba(239,68,68,0.5)';
-        } else if (!agents.length) {
-            sbStatus.textContent = '🟡 No Agents Connected';
-            sbStatus.style.color = 'var(--color-medium)';
-            if (bar) bar.style.borderBottomColor = 'rgba(234,179,8,0.3)';
-        } else {
-            sbStatus.textContent = '🟢 System Healthy';
-            sbStatus.style.color = 'var(--color-low)';
-            if (bar) bar.style.borderBottomColor = 'rgba(34,197,94,0.3)';
-        }
+        if (!v) { sbStatus.textContent = 'Not scanned yet'; sbStatus.style.color = 'var(--text-muted)'; }
+        else if (v.docker !== 'connected') { sbStatus.textContent = 'Docker not connected'; sbStatus.style.color = 'var(--color-medium)'; }
+        else { sbStatus.textContent = `Docker connected`; sbStatus.style.color = 'var(--text-secondary)'; }
     }
 }
+window.updateStatusBar = updateStatusBar;
 
 // ── Mini Chart: Attack Rate (lazy init + update-not-destroy) ──
 function updateAttackRateChart(rate) {
@@ -239,34 +222,22 @@ window.exportReport = async function() {
     const btn = document.getElementById('btn-export-report');
     if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Generating...'; }
     try {
-        const [ar, mr, rr, sr] = await Promise.allSettled([
-            fetch(`${API_BASE}/api/agent-status`).then(r => r.json()),
-            fetch(`${API_BASE}/api/security-metrics`).then(r => r.json()),
+        const authed = (url) => (window.CS && window.CS.authFetch ? window.CS.authFetch(url) : fetch(url)).then(r => r.json());
+        const [rr, sr, vf, vx] = await Promise.allSettled([
             fetch(`${API_BASE}/api/results`).then(r => r.json()),
             fetch(`${API_BASE}/api/soc-timeline?limit=50`).then(r => r.json()),
+            authed(`${API_BASE}/api/vuln/findings`),
+            authed(`${API_BASE}/api/vuln/vex`),
         ]);
-        const agents = ar.status === 'fulfilled' ? ar.value.agents : [];
-        const metrics = mr.status === 'fulfilled' ? mr.value.metrics : {};
-        const events = sr.status === 'fulfilled' ? sr.value.events : [];
-        const history = getScanHistory().map(h => ({ timestamp:h.timestamp, risk:h.risk, findings_count:h.findingsCount }));
-
-        const activeAgent = agents && agents.length > 0 ? agents[0] : null;
-        let primaryIp = 'Unknown';
-        if (activeAgent && activeAgent.open_ports && activeAgent.open_ports.length > 0) {
-            primaryIp = activeAgent.open_ports[0].ip === '::' ? '127.0.0.1' : activeAgent.open_ports[0].ip;
-        }
-
+        const val = (x, k) => (x.status === 'fulfilled' && x.value ? x.value[k] : null);
         const safeData = {
-            target_info: {
-                hostname: activeAgent ? activeAgent.hostname : "Unknown",
-                ip_address: primaryIp,
-                timestamp: new Date().toISOString(),
-                agent_version: activeAgent ? activeAgent.agentVersion : "N/A"
-            },
-            history: history || [],
-            agents: agents || [],
-            metrics: metrics || {},
-            events: events || []
+            generated_at: new Date().toISOString(),
+            note: 'Only data the backend actually collected. Empty sections mean nothing was collected or you are not signed in.',
+            last_pipeline_result: val(rr, 'data'),
+            container_findings: val(vf, 'data'),
+            vex_candidates: val(vx, 'data'),
+            events: val(sr, 'events') || [],
+            history: getScanHistory().map(h => ({ timestamp:h.timestamp, risk:h.risk, findings_count:h.findingsCount })),
         };
 
         const blob = new Blob([JSON.stringify(safeData, null, 2)], { type: 'application/json' });
@@ -292,36 +263,11 @@ document.addEventListener('DOMContentLoaded', () => {
     renderSocTimeline();
     addSocEvent('INFO', 'CloudShield Dashboard v3 initialized.');
 
-    // Panel navigation
-    const pastePanel    = document.getElementById('config-panel');
-    const telemetryPanel = document.getElementById('telemetry-panel');
-    const s3Panel       = document.getElementById('s3-check-panel');
-    const attackPanel   = document.getElementById('attack-dashboard');
-
-    document.getElementById('btn-paste-panel')?.addEventListener('click', () => {
-        pastePanel.classList.remove('hidden');
-        [telemetryPanel, s3Panel, attackPanel].forEach(p => p?.classList.add('hidden'));
-    });
-    document.getElementById('btn-telemetry-panel')?.addEventListener('click', () => {
-        telemetryPanel.classList.remove('hidden');
-        attackPanel?.classList.remove('hidden');
-        [pastePanel, s3Panel].forEach(p => p?.classList.add('hidden'));
-    });
-    document.getElementById('btn-storage-panel')?.addEventListener('click', () => {
-        s3Panel.classList.remove('hidden');
-        [pastePanel, telemetryPanel, attackPanel].forEach(p => p?.classList.add('hidden'));
-    });
-    document.getElementById('agent-sort-select')?.addEventListener('change', e => {
-        currentFleetSort = e.target.value;
-        fetchAgentTelemetry();
-    });
+    const pastePanel = document.getElementById('config-panel');
+    const s3Panel    = document.getElementById('s3-check-panel');
 
     // Keyboard shortcuts
     document.addEventListener('keydown', e => {
-        const tag = document.activeElement?.tagName;
-        if (e.key === 'Enter' && tag !== 'TEXTAREA' && tag !== 'INPUT' && tag !== 'BUTTON') {
-            if (!document.getElementById('btn-scan')?.disabled) runScan();
-        }
         if (e.key === 'Escape') {
             [pastePanel, s3Panel].forEach(p => p?.classList.add('hidden'));
         }
@@ -508,219 +454,10 @@ function exportStorageReport() {
     URL.revokeObjectURL(url);
 }
 
-// ── Security Metrics + Attack Rate ──
-
-window.fetchSecurityMetrics = async function(silent = false) {
-    try {
-        const res = await fetch(`${API_BASE}/api/security-metrics`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        if (!json || json.status !== 'success') {
-            if (!silent) showToast("❌ Failed to load metrics", "error");
-            return;
-        }
-        const m = json.metrics || {};
-        lastMetricsData = m;
-
-        // Cards
-        const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v ?? 0; };
-        set('metric-blocked-ips',  m.total_blocked);
-        set('metric-attack-ips',   m.total_attack_ips);
-        set('metric-attack-rate',  m.attack_rate);
-        set('metric-peak-rate',    m.peak_attack_rate);
-
-        // Live mini-chart
-        updateAttackRateChart(m.attack_rate || 0);
-
-        // Blocked IPs list
-        const listDiv = document.getElementById('blocked-ips-list');
-        if (listDiv) {
-            if (!m.blocked_ips?.length) {
-                listDiv.innerHTML = '<div style="color:var(--text-secondary);font-size:0.85rem;">No active blocks.</div>';
-            } else {
-                listDiv.innerHTML = m.blocked_ips.map(b =>
-                    `<div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(255,255,255,0.05);padding-bottom:0.5rem;font-size:0.85rem;">
-                        <div><strong style="color:var(--color-critical)">${escapeHtml(b.ip)}</strong> <span style="color:var(--text-secondary);font-size:0.75rem;">(${escapeHtml(b.rule_id||'Pending')})</span></div>
-                        <div style="color:var(--text-secondary)">Expires: <strong style="color:var(--color-info);">${b.time_remaining_seconds}s</strong></div>
-                    </div>`
-                ).join('');
-                m.blocked_ips.forEach(b => {
-                    const k = `blocked-${b.ip}`;
-                    if (!sessionStorage.getItem(k)) {
-                        addSocEvent('CRITICAL', `IP ${b.ip} blocked at Cloudflare Edge. Rule: ${b.rule_id||'Pending'}`);
-                        sessionStorage.setItem(k, '1');
-                    }
-                });
-            }
-        }
-
-        // SOC events for attack IPs
-        (m.recent_attacks||[]).forEach(a => {
-            const k = `attack-${a.ip}-${a.attempts}`;
-            if (!sessionStorage.getItem(k) && a.attempts >= 3) {
-                addSocEvent('WARNING', `Spoofing from ${a.ip} — ${a.attempts} bad auth attempts.`);
-                sessionStorage.setItem(k, '1');
-            }
-        });
-
-        updateStatusBar();
-    } catch (e) {
-        if (!silent) showToast("❌ Security metrics unavailable", "error");
-    }
-};
-
-// ── Agent Telemetry ──
-// ── Agent Telemetry ───────────────────────────────────────────
-function updateAgentsUI(agents) {
-    if (!agents) return;
-    const badge     = document.getElementById('agent-status-badge');
-    const container = document.getElementById('telemetry-container');
-    const loading   = document.getElementById('telemetry-loading');
-    const controls  = document.getElementById('fleet-controls');
-    if (!badge || !container) return;
-
-    if (!agents.length) {
-        badge.textContent = '🔴 Offline';
-        badge.style.cssText = 'background:rgba(239,68,68,0.1);color:var(--color-critical);';
-        container.innerHTML = '<div style="color:var(--text-secondary);text-align:center;padding:2rem;">No agents currently connected.</div>';
-        if (loading) loading.style.display = 'none';
-        if (controls) controls.style.display = 'none';
-        document.getElementById('fleet-critical-banner')?.remove();
-        lastAgentsData = [];
-        updateStatusBar();
-        return;
-    }
-
-    lastAgentsData = agents;
-    if (loading) loading.style.display = 'none';
-    if (controls) controls.style.display = 'flex';
-
-    // Sort
-    const sortedAgents = [...agents].sort((a, b) => {
-        if (currentFleetSort === 'risk')   return (b.risk_score||0) - (a.risk_score||0);
-        if (currentFleetSort === 'health') return (b.healthScore||0) - (a.healthScore||0);
-        return (a.hostname||'z').localeCompare(b.hostname||'z');
-    });
-
-    const onlineCount  = sortedAgents.filter(a => a.connection_status === 'online').length;
-    const criticalCount = sortedAgents.filter(a => a.risk_level === 'Critical').length;
-    const avgHealth    = Math.round(sortedAgents.reduce((s,a) => s+(a.healthScore||100),0)/sortedAgents.length);
-
-    // Fleet badge
-    badge.textContent = onlineCount > 0 ? `🟢 ${onlineCount}/${sortedAgents.length} Online` : '🔴 Offline';
-    badge.style.cssText = onlineCount > 0
-        ? 'background:rgba(34,197,94,0.15);color:var(--color-low);'
-        : 'background:rgba(239,68,68,0.1);color:var(--color-critical);';
-
-    const set = (id,v,s='') => { const el=document.getElementById(id); if(el){el.textContent=v; if(s) el.style.cssText=s;} };
-    set('fleet-total-count', sortedAgents.length);
-    set('fleet-critical-count', criticalCount);
-    set('fleet-health-score', avgHealth+'%', `color:${avgHealth<50?'var(--color-critical)':avgHealth<80?'var(--color-medium)':'var(--color-low)'}`);
-
-    // Agent cards
-    container.innerHTML = sortedAgents.map(agent => {
-        const riskColor = {Critical:'var(--color-critical)',High:'var(--color-high)',Medium:'var(--color-medium)'}[agent.risk_level]||'var(--color-low)';
-        const lastSeen  = agent.last_seen_seconds_ago || 0;
-        let connBadge, connBg, connColor;
-        if (agent.connection_status === 'online' && lastSeen <= 60) {
-            connBadge='🟢 Online';  connBg='rgba(34,197,94,0.15)';  connColor='var(--color-low)';
-        } else if (agent.connection_status === 'stale') {
-            connBadge='🟡 Stale';  connBg='rgba(234,179,8,0.15)';  connColor='var(--color-medium)';
-        } else {
-            connBadge='🔴 Offline'; connBg='rgba(239,68,68,0.1)';   connColor='var(--color-critical)';
-        }
-        const cpu  = agent.cpu_percent  || 0;
-        const ram  = agent.ram_percent  || 0;
-        const cves = agent.cves || { critical:0, high:0 };
-        const bd   = agent.risk_breakdown || { system:0, network:0, cve:0 };
-        const ports = agent.open_ports?.length
-            ? agent.open_ports.map(p => `<li style="margin-bottom:0.2rem;"><code style="background:var(--bg-primary);padding:0.1rem 0.3rem;">${p.port}</code> <span style="color:var(--text-secondary)">${p.ip}</span></li>`).join('')
-            : '<li style="color:var(--color-low)">✅ No unauthorized ports.</li>';
-
-        return `<div style="border:1px solid var(--border-glass);border-radius:6px;overflow:hidden;background:rgba(255,255,255,0.02);margin-bottom:1rem;">
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:0.75rem 1rem;border-bottom:1px solid var(--border-glass);background:rgba(0,0,0,0.2);">
-                <div style="display:flex;align-items:center;gap:0.5rem;">
-                    <span style="font-size:1.2rem;">🖥️</span>
-                    <div>
-                        <div style="font-weight:bold;">${escapeHtml(agent.hostname||'Unknown')}</div>
-                        <div style="font-size:0.73rem;color:var(--text-secondary);">${escapeHtml(agent.agentId)} | v${escapeHtml(agent.agentVersion||'1.0')}</div>
-                    </div>
-                </div>
-                <div style="display:flex;gap:1rem;align-items:center;">
-                    <span style="display:inline-flex;align-items:center;padding:0.2rem 0.6rem;border-radius:999px;font-size:0.78rem;font-weight:600;background:${connBg};color:${connColor};border:1px solid ${connColor};">${connBadge}</span>
-                    <div style="text-align:right;"><div style="font-size:1.05rem;font-weight:bold;color:${riskColor};">${agent.risk_level} RISK</div><div style="font-size:0.72rem;color:var(--text-secondary);">Score:${agent.risk_score} | Health:${agent.healthScore}%</div></div>
-                </div>
-            </div>
-            ${agent.priorityFix&&agent.priorityFix!=='No immediate action required.'?`<div style="padding:0.45rem 1rem;background:rgba(239,68,68,0.08);border-bottom:1px solid var(--border-glass);font-size:0.83rem;"><strong style="color:var(--color-critical);">⚡ Priority Fix:</strong> ${escapeHtml(agent.priorityFix)}</div>`:''}
-            <div style="padding:1rem;">
-                <div style="display:flex;justify-content:space-around;margin-bottom:1rem;background:rgba(0,0,0,0.15);padding:0.45rem;border-radius:4px;font-size:0.78rem;">
-                    <div>System:<strong style="color:${bd.system>0?'var(--color-high)':'var(--text-secondary)'}"> ${bd.system}</strong></div>
-                    <div>Network:<strong style="color:${bd.network>0?'var(--color-high)':'var(--text-secondary)'}"> ${bd.network}</strong></div>
-                    <div>CVE:<strong style="color:${bd.cve>0?'var(--color-critical)':'var(--text-secondary)'}"> ${bd.cve}</strong></div>
-                </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-bottom:1rem;">
-                    <div>
-                        <div style="display:flex;justify-content:space-between;font-size:0.83rem;margin-bottom:0.2rem;"><span>CPU</span><span>${cpu}%</span></div>
-                        <div style="height:7px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;"><div style="width:${cpu}%;height:100%;background:${cpu>90?'var(--color-critical)':cpu>70?'var(--color-medium)':'var(--color-info)'};transition:width .3s;"></div></div>
-                    </div>
-                    <div>
-                        <div style="display:flex;justify-content:space-between;font-size:0.83rem;margin-bottom:0.2rem;"><span>RAM</span><span>${ram}%</span></div>
-                        <div style="height:7px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;"><div style="width:${ram}%;height:100%;background:${ram>90?'var(--color-critical)':'var(--color-medium)'};transition:width .3s;"></div></div>
-                    </div>
-                </div>
-                <div style="margin-top:0.75rem;text-align:right;font-size:0.72rem;color:var(--text-secondary);">Updated ${lastSeen}s ago</div>
-            </div>
-        </div>`;
-    }).join('');
-
-    // Critical banner
-    const section = document.getElementById('telemetry-panel');
-    let banner = document.getElementById('fleet-critical-banner');
-    if (criticalCount > 0) {
-        if (!banner) {
-            banner = document.createElement('div');
-            banner.id = 'fleet-critical-banner';
-            banner.style.cssText = 'padding:0.65rem 1rem;background:rgba(239,68,68,0.15);border:1px solid var(--color-critical);border-radius:6px;margin:0.75rem 0;color:var(--color-critical);display:flex;align-items:center;gap:0.5rem;font-size:0.9rem;';
-            banner.innerHTML = `<strong>🚨 FLEET ALERT:</strong> ${criticalCount} agent(s) at critical risk. Immediate remediation required.`;
-            section.insertBefore(banner, controls);
-            addSocEvent('CRITICAL', `Fleet alert: ${criticalCount} critical-risk agent(s).`);
-        }
-    } else {
-        banner?.remove();
-    }
-    updateStatusBar();
-}
-
-function updateSecurityMetricsUI(m) {
-    if (!m) return;
-    lastMetricsData = m;
-    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v ?? 0; };
-    set('metric-blocked-ips',  m.total_blocked);
-    set('metric-attack-ips',   m.total_attack_ips || m.total_attack_ips_count || 0);
-    set('metric-attack-rate',  m.attack_rate);
-    set('metric-peak-rate',    m.peak_attack_rate);
-
-    updateAttackRateChart(m.attack_rate || 0);
-
-    const listDiv = document.getElementById('blocked-ips-list');
-    if (listDiv) {
-        if (!m.blocked_ips?.length) {
-            listDiv.innerHTML = '<div style="color:var(--text-secondary);font-size:0.85rem;">No active blocks.</div>';
-        } else {
-            listDiv.innerHTML = m.blocked_ips.map(b =>
-                `<div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(255,255,255,0.05);padding-bottom:0.5rem;font-size:0.85rem;">
-                    <div><strong style="color:var(--color-critical)">${escapeHtml(b.ip)}</strong></div>
-                    <div style="color:var(--text-secondary)">Expires: <strong style="color:var(--color-info);">${b.time_remaining_seconds}s</strong></div>
-                </div>`
-            ).join('');
-        }
-    }
-}
-
 function updateGlobalRiskUI(risk) {
-    if (!risk) return;
     const rEl = document.getElementById('sb-global-risk');
     if (!rEl) return;
+    if (!risk) { rEl.textContent = 'not evaluated'; rEl.style.color = 'var(--text-muted)'; return; }
     const score = risk.final_score || 0;
     const category = risk.category || 'LOW';
     rEl.textContent = `${score}/100`;
@@ -1075,23 +812,11 @@ async function fetchDashboardHub(isSilent = false) {
 
         const data = json.data;
         
-        // 1. Update Agents
-        if (data.agents) updateAgentsUI(data.agents);
-        
-        // 2. Update Security Metrics
-        if (data.metrics) updateSecurityMetricsUI(data.metrics);
-        
-        // 3. Update Global Risk
-        if (data.risk) updateGlobalRiskUI(data.risk);
+        // Risk is null until a real scan has stored findings.
+        updateGlobalRiskUI(data.risk);
 
         // 4. Update Alerts & Keys
         if (data.alerts) updateAlertsUI(data.alerts);
-        if (data.deploy) {
-            // The summary only says whether a key is configured; the key itself
-            // is fetched by an admin in the Deploy Agent dialog.
-            _deployDownloadUrl = data.deploy.download_url;
-        }
-
         updateStatusBar();
     } catch (e) {
         console.error("Hub fetch error:", e);
@@ -1101,53 +826,9 @@ async function fetchDashboardHub(isSilent = false) {
 function startSaaSPerformanceHub() {
     if (_hubInterval) clearInterval(_hubInterval);
 
-    // ── SSE (Server-Sent Events) for real-time push ──
-    // Falls back to 30s polling if SSE is not supported or fails
-    let sseActive = false;
-
-    if (typeof EventSource !== 'undefined') {
-        try {
-            const evtSource = new EventSource(`${API_BASE}/api/stream`);
-
-            evtSource.addEventListener('agent_update', (e) => {
-                try {
-                    const d = JSON.parse(e.data);
-                    // Merge SSE push into a minimal agent update
-                    if (lastAgentsData) {
-                        const idx = lastAgentsData.findIndex(a => a.agentId === d.agentId);
-                        if (idx >= 0) {
-                            lastAgentsData[idx].cpu_percent = d.cpu;
-                            lastAgentsData[idx].ram_percent = d.ram;
-                            lastAgentsData[idx].risk_score  = d.risk_score;
-                            lastAgentsData[idx].risk_level  = d.risk_level;
-                            lastAgentsData[idx].last_seen_seconds_ago = 0;
-                            lastAgentsData[idx].connection_status = 'online';
-                            updateAgentsUI(lastAgentsData);
-                        }
-                    }
-                    updateRiskTrendChart(d.risk_score || 0);
-                    addSocEvent('INFO', `Live update: ${d.hostname || d.agentId} | Risk ${d.risk_level}`);
-                } catch (_) {}
-            });
-
-            evtSource.onerror = () => {
-                if (sseActive) return; // Already logged
-                console.warn('[SSE] Stream error — falling back to 30s polling');
-                sseActive = false;
-            };
-
-            evtSource.onopen = () => {
-                sseActive = true;
-                addSocEvent('INFO', 'Real-time SSE stream connected.');
-            };
-        } catch (_) {
-            console.warn('[SSE] Could not connect — using polling only');
-        }
-    }
-
     // Always run initial hub fetch + 3s polling as reliable baseline
     fetchDashboardHub(true);
-    _hubInterval = setInterval(() => fetchDashboardHub(true), 3000);
+    _hubInterval = setInterval(() => fetchDashboardHub(true), 30000);
 }
 
 // ── Global Exports ──
@@ -1160,104 +841,8 @@ window.copyCommand       = copyCommand;
 window.checkS3Bucket     = checkS3Bucket;
 window.toggleHistory     = toggleHistory;
 window.exportStorageReport = exportStorageReport;
-window.fetchSecurityMetrics = window.fetchSecurityMetrics;
 window.reloadScan        = reloadScan;
     startSaaSPerformanceHub();
-
-// ── Deploy Agent Modal ──
-let _deployApiKey = '';
-let _deployDownloadUrl = '';
-
-window.openDeployModal = async function() {
-    const modal = document.getElementById('deploy-modal');
-    if (!modal) return;
-    modal.classList.remove('hidden');
-    document.body.style.overflow = 'hidden';
-
-    // The signing key is a secret: only a signed-in admin can read it.
-    _deployDownloadUrl = `${API_BASE}/api/download-agent`;
-    _deployApiKey = '<sign in as admin to reveal>';
-    try {
-        const res = await window.CS.authFetch(`${API_BASE}/api/agent-keys`);
-        if (res.ok) {
-            const data = await res.json();
-            _deployApiKey = data.api_key;
-            _deployDownloadUrl = data.download_url || _deployDownloadUrl;
-        } else if (res.status === 401 || res.status === 403) {
-            window.CS.promptSignIn('Sign in as an admin to reveal the agent key.', () => window.openDeployModal());
-        }
-    } catch {
-        _deployApiKey = '<unavailable>';
-    }
-
-    // Populate UI
-    const keyEl = document.getElementById('deploy-api-key');
-    if (keyEl) keyEl.textContent = _deployApiKey;
-
-    const cmdEl = document.getElementById('deploy-cli-cmd');
-    if (cmdEl) cmdEl.textContent = `.\\cloudshield-agent.exe --key ${_deployApiKey}`;
-
-    const oneEl = document.getElementById('deploy-oneliner');
-    if (oneEl) oneEl.textContent =
-        `Invoke-WebRequest "${_deployDownloadUrl}" -OutFile cloudshield-agent.exe; .\\cloudshield-agent.exe --key ${_deployApiKey}`;
-};
-
-window.closeDeployModal = function() {
-    const modal = document.getElementById('deploy-modal');
-    if (modal) modal.classList.add('hidden');
-    document.body.style.overflow = '';
-};
-
-window.closeDeployModalOutside = function(e) {
-    if (e.target.id === 'deploy-modal') window.closeDeployModal();
-};
-
-window.downloadAgent = function() {
-    const url = `${API_BASE}/api/download-agent`;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'cloudshield-agent.exe';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    showToast('Downloading CloudShield Agent...', 'success');
-    addSocEvent('INFO', 'Agent download initiated from Deploy Agent modal.');
-};
-
-window.copyApiKey = function() {
-    if (!_deployApiKey) return;
-    navigator.clipboard.writeText(_deployApiKey).then(() => {
-        showToast('API Key copied to clipboard!', 'success');
-    }).catch(() => {
-        showToast('Copy failed — please copy manually.', 'warning');
-    });
-};
-
-window.copyCliCmd = function() {
-    const el = document.getElementById('deploy-cli-cmd');
-    if (!el) return;
-    navigator.clipboard.writeText(el.textContent).then(() => {
-        showToast('CLI command copied!', 'success');
-    }).catch(() => showToast('Copy failed.', 'warning'));
-};
-
-window.copyOneliner = function() {
-    const el = document.getElementById('deploy-oneliner');
-    if (!el) return;
-    navigator.clipboard.writeText(el.textContent).then(() => {
-        showToast('One-liner copied!', 'success');
-    }).catch(() => showToast('Copy failed.', 'warning'));
-};
-
-// Keyboard: Esc closes modal
-document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-        const modal = document.getElementById('deploy-modal');
-        if (modal && !modal.classList.contains('hidden')) {
-            window.closeDeployModal();
-        }
-    }
-});
 
 // ══════════════════════════════════════════════════════════════════
 //  EXTENDED MODULES — Container Scan, AI Analysis, Compliance
@@ -1304,9 +889,8 @@ window.runContainerScan = async function() {
             
             console.log("Findings sent to AI:", findingsList);
             runAIAnalysis(findingsList);
-        } else if (json?.data?.engine === 'osv-name-only') {
-            const n = (json.data.unverified_advisories || []).length;
-            resultEl.innerHTML = `<div class="notice notice-warn"><strong>Image not scanned.</strong> Trivy is not available on the server, so installed package versions could not be read. OSV.dev lists ${n} advisories for this package name, but none were matched to this image, so they are not shown as findings.</div>`;
+        } else if (json?.data?.status === 'scanner_unavailable') {
+            resultEl.innerHTML = `<div class="notice notice-warn"><strong>Image not scanned.</strong> Trivy is not available on this server, so nothing is known about this image yet. This is not a clean result.</div>`;
         } else if (json?.status !== 'completed') {
             resultEl.innerHTML = `<div class="notice notice-error"><strong>Scan failed.</strong> ${escapeHtml(json?.data?.message || json?.message || 'Unknown error')}</div>`;
         } else {
@@ -1521,190 +1105,6 @@ window.closeAlertsModalOutside = function(e) {
 // Consolidated Polling - Hub handles everything every 30s
 startSaaSPerformanceHub();
 
-
-
-// %% ANY.RUN / Malware Sandbox Integration %%
-window.openSandbox = function() {
-    document.querySelectorAll(".section").forEach(s => s.classList.add("hidden"));
-    document.getElementById("sandbox-panel").classList.remove("hidden");
-};
-
-window.detonateSandbox = async function() {
-    const target = document.getElementById("sandbox-target").value;
-    if (!target) { showToast("Enter a target hash, IP or URL", "warning"); return; }
-    
-    document.getElementById("sandbox-results").style.display = "block";
-    document.getElementById("sandbox-process-tree").innerHTML = "<div style=\"padding:1rem;\">Booting secure VM... Injecting target...</div>";
-    
-    showToast("Detonation started in Sandbox VM", "info");
-    
-    // Simulate ANY.RUN process tree generation
-    setTimeout(() => {
-        document.getElementById("sandbox-process-tree").innerHTML = `
-            <div style="color:var(--color-critical)">[13:42:01] �&� WINWORD.EXE (PID: 4012)</div>
-            <div style="margin-left: 1.5rem; color:var(--text-secondary)">%% [13:42:03] cmd.exe /c powershell -enc JABzAD0ATgBlAHcALQBPAGIA... (PID: 4088)</div>
-            <div style="margin-left: 3rem; color:var(--color-critical)">%% [13:42:04] =ب� powershell.exe (PID: 4102) - Bypassed AMSI</div>
-            <div style="margin-left: 4.5rem; color:var(--color-critical)">%% [13:42:05] =ب� rundll32.exe (PID: 4210) - Network Connection</div>
-        `;
-        document.getElementById("sandbox-network").innerHTML = `
-            <div>TCP 10.0.2.15:49152 -> <span style="color:var(--color-critical)">185.220.101.44:443</span> (Malicious IP)</div>
-            <div>DNS Query: <span style="color:var(--color-high)">c2.evil-domain.com</span></div>
-        `;
-        document.getElementById("sandbox-iocs").innerHTML = `
-            <div>IP: 185.220.101.44 (AbuseIPDB Score: 100)</div>
-            <div>Domain: c2.evil-domain.com</div>
-            <div>SHA256: 4a2b1... (Dropper)</div>
-        `;
-        showToast("Detonation complete. 3 IOCs extracted.", "warning");
-        addSocEvent("CRITICAL", "Sandbox Detonation: Malicious Macro Execution Detected");
-    }, 3000);
-};
-
-// %% Velociraptor / Threat Hunting Integration %%
-window.setVQLTemplate = function(type) {
-    const box = document.getElementById("vql-query");
-    if (type === "process") {
-        box.value = "SELECT * FROM Windows.System.Powershell.Execution() WHERE CommandLine =~ \"Hidden|EncodedCommand\"";
-    } else if (type === "autorun") {
-        box.value = "SELECT * FROM Windows.Sys.Autorun() WHERE Executable =~ \"Temp|AppData\"";
-    } else if (type === "net") {
-        box.value = "SELECT * FROM Windows.Network.Netstat() WHERE Status = \"ESTABLISHED\" AND Pid in (SELECT Pid FROM Windows.System.Pslist() WHERE Name =~ \"powershell|cmd\")";
-    }
-};
-
-window.runThreatHunt = function() {
-    const q = document.getElementById("vql-query").value;
-    if (!q) { showToast("Enter a VQL query", "warning"); return; }
-    
-    document.getElementById("hunt-results").style.display = "block";
-    document.getElementById("hunt-results").innerHTML = "<div style=\"padding:1rem;color:var(--color-high)\">Dispatching VQL to 50 active endpoints...</div>";
-    
-    showToast("VQL Hunt Dispatched", "info");
-    
-    setTimeout(() => {
-        document.getElementById("hunt-results").innerHTML = `
-            <table style="width:100%; border-collapse: collapse; text-align: left;">
-                <tr style="border-bottom: 1px solid var(--border-glass)"><th>Hostname</th><th>Timestamp</th><th>Match Detail</th></tr>
-                <tr><td>WIN-DESKTOP-01</td><td>2024-05-01 13:45:01</td><td style="color:var(--color-critical)">powershell.exe -WindowStyle Hidden -Enc JAB...</td></tr>
-                <tr><td>WIN-SRV-WEB</td><td>2024-05-01 13:45:02</td><td style="color:var(--color-critical)">cmd.exe /c start /MIN powershell.exe...</td></tr>
-            </table>
-        `;
-        showToast("Hunt Complete. 2 Matches Found.", "warning");
-        addSocEvent("HIGH", "Threat Hunt VQL Matched on 2 Endpoints");
-    }, 2500);
-};
-
-document.getElementById("btn-siem-panel").addEventListener("click", () => {
-    document.querySelectorAll(".section").forEach(s => s.classList.add("hidden"));
-    document.getElementById("attack-dashboard").classList.remove("hidden");
-});
-
-document.getElementById("btn-hunt-panel").addEventListener("click", () => {
-    document.querySelectorAll(".section").forEach(s => s.classList.add("hidden"));
-    document.getElementById("hunt-panel").classList.remove("hidden");
-});
-
-
-
-// ── ANY.RUN / Malware Sandbox Integration (Real Backend) ──
-window.openSandbox = function() {
-    document.querySelectorAll(".section").forEach(s => s.classList.add("hidden"));
-    document.getElementById("sandbox-panel").classList.remove("hidden");
-};
-
-window.detonateSandbox = async function() {
-    const target = document.getElementById("sandbox-target").value;
-    if (!target) { showToast("Enter a target hash, IP or URL", "warning"); return; }
-    
-    document.getElementById("sandbox-results").style.display = "block";
-    document.getElementById("sandbox-process-tree").innerHTML = "<div style='padding:1rem;color:var(--color-high)'>Booting secure container... Dispatching target...</div>";
-    document.getElementById("sandbox-network").innerHTML = "<div style='padding:0.5rem;'>Analyzing network streams...</div>";
-    document.getElementById("sandbox-iocs").innerHTML = "";
-    
-    showToast("Detonation started in Isolated Sandbox", "info");
-    
-    try {
-        const res = await fetch(`${API_BASE}/api/sandbox/analyze`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ target })
-        });
-        const data = await res.json();
-        
-        if(data.status === "success" && data.data.mode === "reputation") {
-            const d = data.data;
-            const src = (d.sources || []).map(x => "<div>" + escapeHtml(x.source) + ": " +
-                (x.configured === false ? "not configured" : x.error ? "error " + escapeHtml(x.error) :
-                 x.found === false ? "not found" : escapeHtml(String(x.detected ?? 0)) + " / " + escapeHtml(String(x.engines ?? "?")) + " engines") + "</div>").join("");
-            document.getElementById("sandbox-process-tree").innerHTML = "<div class='notice'><strong>Hash reputation: " + escapeHtml(d.verdict.replace('_', ' ')) + ".</strong> A hash is looked up, not executed.</div>";
-            document.getElementById("sandbox-network").innerHTML = src;
-            document.getElementById("sandbox-iocs").innerHTML = "<div>" + escapeHtml(d.hash) + "</div>";
-            showToast("Hash lookup complete: " + d.verdict.replace('_', ' '), d.verdict === "malicious" ? "error" : "info");
-        } else if(data.status === "success") {
-            const processes = data.data.processes.map(p => "<div style='margin-bottom:4px'>└─ " + escapeHtml(p) + "</div>").join("") || "<div style='color:var(--text-muted)'>No suspicious processes detected.</div>";
-            const network = data.data.network.map(n => "<div style='color:var(--color-critical)'>⚠️ " + escapeHtml(n) + "</div>").join("") || "<div style='color:var(--text-muted)'>No outbound connections.</div>";
-            const iocs = data.data.iocs.map(i => "<div>" + escapeHtml(i) + "</div>").join("");
-            
-            document.getElementById("sandbox-process-tree").innerHTML = processes;
-            document.getElementById("sandbox-network").innerHTML = network;
-            document.getElementById("sandbox-iocs").innerHTML = iocs || "<div>Target: " + escapeHtml(data.data.target) + "</div>";
-            if (data.data.simulated) {
-                document.getElementById("sandbox-process-tree").insertAdjacentHTML("afterbegin",
-                    "<div class='notice notice-warn'><strong>Simulated output.</strong> " + escapeHtml(data.data.notice || "Docker is not available; nothing was executed.") + "</div>");
-                showToast("Sandbox unavailable: showing simulated demo output", "warning");
-            } else {
-                showToast("Detonation complete.", "success");
-                addSocEvent("WARNING", "Sandbox detonation completed for: " + target);
-            }
-        } else {
-            showToast("Sandbox failed: " + data.message, "error");
-        }
-    } catch(err) {
-        showToast("Sandbox connection error.", "error");
-    }
-};
-
-document.getElementById("btn-siem-panel").addEventListener("click", () => {
-    document.querySelectorAll(".section").forEach(s => s.classList.add("hidden"));
-    document.getElementById("attack-dashboard").classList.remove("hidden");
-});
-
-document.getElementById("btn-hunt-panel").addEventListener("click", () => {
-    document.querySelectorAll(".section").forEach(s => s.classList.add("hidden"));
-    document.getElementById("hunt-panel").classList.remove("hidden");
-    // Pre-load all events immediately
-    window.runThreatHunt();
-});
-
-window.runThreatHunt = async function() {
-    const q = document.getElementById("vql-query").value;
-    
-    document.getElementById("hunt-results").style.display = "block";
-    document.getElementById("hunt-results").innerHTML = "<div style='padding:1rem;color:var(--text-secondary)'>Searching stored agent events...</div>";
-    
-    try {
-        const res = await fetch(`${API_BASE}/api/hunt`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ query: q })
-        });
-        const data = await res.json();
-        
-        if(data.status === "success") {
-            let html = "<table style='width:100%; border-collapse: collapse; text-align: left;'><tr style='border-bottom: 1px solid var(--border-glass)'><th>Timestamp</th><th>Endpoint</th><th>Match Detail</th></tr>";
-            data.results.forEach(r => {
-                html += `<tr><td>${r.timestamp}</td><td>${r.endpoint}</td><td style='color:var(--color-critical)'>${escapeHtml(r.detail)}</td></tr>`;
-            });
-            html += "</table>";
-            if(data.results.length === 0) html = "<div style='padding:1rem;color:var(--color-low)'>No matches found across fleet.</div>";
-            
-            document.getElementById("hunt-results").innerHTML = html;
-            showToast(`Hunt Complete. ${data.results.length} Matches Found.`, "warning");
-        }
-    } catch(err) {
-        document.getElementById("hunt-results").innerHTML = "<div style='color:var(--color-critical)'>Error reaching Threat Hunt API.</div>";
-    }
-};
 
 
 // --- RESTORED CSPM & CONTAINER FUNCTIONS ---
@@ -2167,156 +1567,6 @@ window.renderCompliancePanel = function(compliance) {
         </div>`;
 };
 
-
-
-// Agent Telemetry
-window.fetchAgentTelemetry = async function() {
-    try {
-        const res = await fetch(`${API_BASE}/api/agent-status`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        if (!json || json.status !== 'success') {
-            showToast("❌ Failed to load data", "error");
-            return;
-        }
-
-        const badge     = document.getElementById('agent-status-badge');
-        const container = document.getElementById('telemetry-container');
-        const loading   = document.getElementById('telemetry-loading');
-        const controls  = document.getElementById('fleet-controls');
-        if (!badge || !container) return;
-
-        if (!json.agents?.length) {
-            badge.textContent = '🔴 Offline';
-            badge.style.cssText = 'background:rgba(239,68,68,0.1);color:var(--color-critical);';
-            container.innerHTML = '<div style="color:var(--text-secondary);text-align:center;padding:2rem;">No agents currently connected.</div>';
-            if (loading) loading.style.display = 'none';
-            if (controls) controls.style.display = 'none';
-            document.getElementById('fleet-critical-banner')?.remove();
-            lastAgentsData = [];
-            updateStatusBar();
-            return;
-        }
-
-        lastAgentsData = json.agents;
-        loading.style.display = 'none';
-        if (controls) controls.style.display = 'flex';
-
-        // Sort
-        const agents = [...json.agents].sort((a, b) => {
-            if (currentFleetSort === 'risk')   return (b.risk_score||0) - (a.risk_score||0);
-            if (currentFleetSort === 'health') return (b.healthScore||0) - (a.healthScore||0);
-            return (a.hostname||'z').localeCompare(b.hostname||'z');
-        });
-
-        const onlineCount  = agents.filter(a => a.connection_status === 'online').length;
-        const criticalCount = agents.filter(a => a.risk_level === 'Critical').length;
-        const avgHealth    = Math.round(agents.reduce((s,a) => s+(a.healthScore||100),0)/agents.length);
-
-        // Fleet badge
-        badge.textContent = onlineCount > 0 ? `🟢 ${onlineCount}/${agents.length} Online` : '🔴 Offline';
-        badge.style.cssText = onlineCount > 0
-            ? 'background:rgba(34,197,94,0.15);color:var(--color-low);'
-            : 'background:rgba(239,68,68,0.1);color:var(--color-critical);';
-
-        const set = (id,v,s='') => { const el=document.getElementById(id); if(el){el.textContent=v; if(s) el.style.cssText=s;} };
-        set('fleet-total-count', agents.length);
-        set('fleet-critical-count', criticalCount);
-        set('fleet-health-score', avgHealth+'%', `color:${avgHealth<50?'var(--color-critical)':avgHealth<80?'var(--color-medium)':'var(--color-low)'}`);
-
-        // Agent cards
-        container.innerHTML = agents.map(agent => {
-            const riskColor = {Critical:'var(--color-critical)',High:'var(--color-high)',Medium:'var(--color-medium)'}[agent.risk_level]||'var(--color-low)';
-            const lastSeen  = agent.last_seen_seconds_ago || 0;
-            let connBadge, connBg, connColor;
-            if (agent.connection_status === 'online' && lastSeen <= 60) {
-                connBadge='🟢 Online';  connBg='rgba(34,197,94,0.15)';  connColor='var(--color-low)';
-            } else if (agent.connection_status === 'stale') {
-                connBadge='🟡 Stale';  connBg='rgba(234,179,8,0.15)';  connColor='var(--color-medium)';
-            } else {
-                connBadge='🔴 Offline'; connBg='rgba(239,68,68,0.1)';   connColor='var(--color-critical)';
-            }
-            const cpu  = agent.cpu_percent  || 0;
-            const ram  = agent.ram_percent  || 0;
-            const cves = agent.cves || { critical:0, high:0 };
-            const bd   = agent.risk_breakdown || { system:0, network:0, cve:0 };
-            const ports = agent.open_ports?.length
-                ? agent.open_ports.map(p => `<li style="margin-bottom:0.2rem;"><code style="background:var(--bg-primary);padding:0.1rem 0.3rem;">${p.port}</code> <span style="color:var(--text-secondary)">${p.ip}</span></li>`).join('')
-                : '<li style="color:var(--color-low)">✅ No unauthorized ports.</li>';
-
-            return `<div style="border:1px solid var(--border-glass);border-radius:6px;overflow:hidden;background:rgba(255,255,255,0.02);margin-bottom:1rem;">
-                <div style="display:flex;justify-content:space-between;align-items:center;padding:0.75rem 1rem;border-bottom:1px solid var(--border-glass);background:rgba(0,0,0,0.2);">
-                    <div style="display:flex;align-items:center;gap:0.5rem;">
-                        <span style="font-size:1.2rem;">🖥️</span>
-                        <div>
-                            <div style="font-weight:bold;">${escapeHtml(agent.hostname||'Unknown')}</div>
-                            <div style="font-size:0.73rem;color:var(--text-secondary);">${escapeHtml(agent.agentId)} | v${escapeHtml(agent.agentVersion||'1.0')}</div>
-                        </div>
-                    </div>
-                    <div style="display:flex;gap:1rem;align-items:center;">
-                        <span style="display:inline-flex;align-items:center;padding:0.2rem 0.6rem;border-radius:999px;font-size:0.78rem;font-weight:600;background:${connBg};color:${connColor};border:1px solid ${connColor};">${connBadge}</span>
-                        <div style="text-align:right;"><div style="font-size:1.05rem;font-weight:bold;color:${riskColor};">${agent.risk_level} RISK</div><div style="font-size:0.72rem;color:var(--text-secondary);">Score:${agent.risk_score} | Health:${agent.healthScore}%</div></div>
-                    </div>
-                </div>
-                ${agent.priorityFix&&agent.priorityFix!=='No immediate action required.'?`<div style="padding:0.45rem 1rem;background:rgba(239,68,68,0.08);border-bottom:1px solid var(--border-glass);font-size:0.83rem;"><strong style="color:var(--color-critical);">⚡ Priority Fix:</strong> ${escapeHtml(agent.priorityFix)}</div>`:''}
-                <div style="padding:1rem;">
-                    <div style="display:flex;justify-content:space-around;margin-bottom:1rem;background:rgba(0,0,0,0.15);padding:0.45rem;border-radius:4px;font-size:0.78rem;">
-                        <div>System:<strong style="color:${bd.system>0?'var(--color-high)':'var(--text-secondary)'}"> ${bd.system}</strong></div>
-                        <div>Network:<strong style="color:${bd.network>0?'var(--color-high)':'var(--text-secondary)'}"> ${bd.network}</strong></div>
-                        <div>CVE:<strong style="color:${bd.cve>0?'var(--color-critical)':'var(--text-secondary)'}"> ${bd.cve}</strong></div>
-                    </div>
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-bottom:1rem;">
-                        <div>
-                            <div style="display:flex;justify-content:space-between;font-size:0.83rem;margin-bottom:0.2rem;"><span>CPU</span><span>${cpu}%</span></div>
-                            <div style="height:7px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;"><div style="width:${cpu}%;height:100%;background:${cpu>90?'var(--color-critical)':cpu>70?'var(--color-medium)':'var(--color-info)'};transition:width .3s;"></div></div>
-                        </div>
-                        <div>
-                            <div style="display:flex;justify-content:space-between;font-size:0.83rem;margin-bottom:0.2rem;"><span>RAM</span><span>${ram}%</span></div>
-                            <div style="height:7px;background:rgba(255,255,255,0.08);border-radius:4px;overflow:hidden;"><div style="width:${ram}%;height:100%;background:${ram>90?'var(--color-critical)':'var(--color-medium)'};transition:width .3s;"></div></div>
-                        </div>
-                    </div>
-                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem;">
-                        <div style="background:rgba(0,0,0,0.2);padding:0.75rem;border-radius:4px;max-height:130px;overflow-y:auto;">
-                            <h3 style="margin:0 0 0.5rem;font-size:0.85rem;color:var(--text-secondary);">Open Ports</h3>
-                            <ul style="list-style:none;padding:0;margin:0;font-size:0.82rem;">${ports}</ul>
-                        </div>
-                        <div style="background:rgba(0,0,0,0.2);padding:0.75rem;border-radius:4px;">
-                            <h3 style="margin:0 0 0.5rem;font-size:0.85rem;color:var(--text-secondary);">CVE Density</h3>
-                            <div style="display:flex;gap:1rem;justify-content:space-around;margin-top:0.25rem;">
-                                <div style="text-align:center;"><div style="font-size:1.3rem;font-weight:800;color:var(--color-critical);">${cves.critical||0}</div><div style="font-size:0.68rem;">CRIT</div></div>
-                                <div style="text-align:center;"><div style="font-size:1.3rem;font-weight:800;color:var(--color-high);">${cves.high||0}</div><div style="font-size:0.68rem;">HIGH</div></div>
-                            </div>
-                        </div>
-                    </div>
-                    <div style="margin-top:0.75rem;text-align:right;font-size:0.72rem;color:var(--text-secondary);">Updated ${lastSeen}s ago</div>
-                </div>
-            </div>`;
-        }).join('');
-
-        // Critical banner
-        const section = document.getElementById('telemetry-panel');
-        let banner = document.getElementById('fleet-critical-banner');
-        if (criticalCount > 0) {
-            if (!banner) {
-                banner = document.createElement('div');
-                banner.id = 'fleet-critical-banner';
-                banner.style.cssText = 'padding:0.65rem 1rem;background:rgba(239,68,68,0.15);border:1px solid var(--color-critical);border-radius:6px;margin:0.75rem 0;color:var(--color-critical);display:flex;align-items:center;gap:0.5rem;font-size:0.9rem;';
-                banner.innerHTML = `<strong>🚨 FLEET ALERT:</strong> ${criticalCount} agent(s) at critical risk. Immediate remediation required.`;
-                section.insertBefore(banner, controls);
-                addSocEvent('CRITICAL', `Fleet alert: ${criticalCount} critical-risk agent(s).`);
-            }
-        } else {
-            banner?.remove();
-        }
-
-        updateStatusBar();
-    } catch (e) {
-        window.CS.reportBackendDown(e);
-    }
-};
-
-setInterval(window.fetchAgentTelemetry, 5000);
-window.fetchAgentTelemetry();
 
 
 // ═══ Cloud Security Panel (Unified) ═══

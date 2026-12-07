@@ -134,7 +134,7 @@ class TestInvestigation(unittest.TestCase):
         self.assertEqual(case["stop_reason"], "budget_exhausted")
 
     def test_unread_versions_reported_as_gap(self):
-        svc, _, _ = make_services(scan_result={"status": "completed", "engine": "osv-name-only",
+        svc, _, _ = make_services(scan_result={"status": "scanner_unavailable", "engine": "none",
                                                "vulnerabilities": []})
         case = investigate(svc, image="nginx:1.27")
         self.assertFalse(case["summary"]["coverage_complete"])

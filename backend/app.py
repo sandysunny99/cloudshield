@@ -19,16 +19,13 @@ import queue
 import yaml
 import boto3
 import re
+import requests
 from botocore.exceptions import ClientError, BotoCoreError
 from botocore.config import Config
 import hmac
 import hashlib
 from functools import wraps
 from flask import Flask, jsonify, request, abort, Response, stream_with_context, g
-
-# In-memory agent telemetry cache (keyed by agentId)
-# Populated by /api/agent-scan to allow /api/report/unified to read live data
-AGENT_CACHE: dict = {}
 
 # SSE event bus — routes push events here, /api/stream reads from it
 import redis
@@ -39,264 +36,7 @@ redis_client = redis.Redis.from_url(
     socket_timeout=2
 )
 
-# -------------------------------------------------------------------
-# HMAC Signature Verification Decorator
-# -------------------------------------------------------------------
-# This decorator protects the /api/agent-scan endpoint by ensuring
-# that only agents possessing the pre‑shared secret key can submit
-# telemetry data. Without this check, an attacker could flood the
-# backend with fabricated vulnerability reports or poison the database.
-# -------------------------------------------------------------------
-
-def verify_hmac(f):
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        # 1. Retrieve the signature from the HTTP headers.
-        #    The agent sends this as 'x-agent-signature'.
-        provided_signature = request.headers.get('x-agent-signature')
-        ts = request.headers.get("x-agent-timestamp")
-        nonce = request.headers.get("x-agent-nonce")
-
-        if not provided_signature or not ts or not nonce:
-            abort(401, description="Missing EDR cryptographic headers")
-
-        # 2. Load the shared secret(s) from environment variables.
-        #    NEVER hardcode this value in the source code.
-        #    We support multiple keys for seamless rotation.
-        agent_keys_env = os.environ.get("AGENT_KEYS") or os.environ.get("CLOUDSHIELD_API_KEY")
-        if not agent_keys_env:
-            abort(500, description="Server misconfiguration: AGENT_KEYS not set")
-            
-        active_keys = [k.strip() for k in agent_keys_env.split(',') if k.strip()]
-
-        # 3. Recompute the HMAC‑SHA256 digest using the raw request body.
-        #    Using `request.get_data()` (bytes) instead of `request.json` ensures
-        #    that any whitespace or formatting changes do not alter the signature.
-        raw_data = request.get_data()
-        try:
-            body_text = raw_data.decode('utf-8')
-        except UnicodeDecodeError:
-            abort(400, description="Body must be UTF-8")
-
-        # The target string matches the agent's signing format: 
-        # "METHOD\nPATH\nTIMESTAMP\nNONCE\nBODY"
-        target_str = f"POST\n{request.path}\n{ts}\n{nonce}\n{body_text}"
-        
-        valid_signature = False
-        for key in active_keys:
-            expected_signature = hmac.new(
-                key=key.encode('utf-8'),
-                msg=target_str.encode('utf-8'),
-                digestmod=hashlib.sha256
-            ).hexdigest()
-
-            # 4. Compare the provided signature with the expected one.
-            #    `hmac.compare_digest()` prevents timing attacks by comparing
-            #    the full string in constant time.
-            if hmac.compare_digest(expected_signature, provided_signature):
-                valid_signature = True
-                break
-
-        if not valid_signature:
-            # We would normally trigger handle_failed_auth here, 
-            # but for the decorator we simply abort with 401.
-            abort(401, description="Invalid cryptographic signature")
-
-        # Anti-replay: checked for every signed route, after the signature.
-        if not is_nonce_valid(nonce, ts):
-            abort(409, description="Duplicate or expired request")
-
-        return f(*args, **kwargs)
-    return decorated_function
-
-
-# -------------------------------------------------------------------
-# Anti‑Replay Nonce Validation
-# -------------------------------------------------------------------
-# Each payload includes a 'timestamp' field (nonce). This sliding‑window
-# cache prevents an attacker from capturing a valid signed payload and
-# resending it multiple times (a replay attack). The window is set to
-# 60 seconds, which allows for reasonable clock skew between agents
-# and the backend while blocking stale or duplicate submissions.
-# -------------------------------------------------------------------
-
-# Simple in‑memory cache for seen nonces. In a production multi‑server
-# deployment, this would be replaced with a shared Redis instance.
-SEEN_NONCES = {} # map nonce -> expiry_timestamp
-NONCE_WINDOW_SECONDS = 60
-
-def is_nonce_valid(nonce, timestamp_str):
-    """
-    Returns True if the nonce is within the allowed time window AND
-    has not been observed previously. Also performs garbage collection
-    on expired nonces to prevent unbounded memory growth.
-    """
-    try:
-        nonce_timestamp = float(timestamp_str)
-    except (ValueError, TypeError):
-        return False
-        
-    current_time = time.time()
-
-    # 1. Check if the nonce is too old or from the future (clock skew).
-    if abs(current_time - nonce_timestamp) > NONCE_WINDOW_SECONDS:
-        return False
-
-    # 2. Reject if we have already processed this exact nonce recently.
-    if nonce in SEEN_NONCES and SEEN_NONCES[nonce] > current_time:
-        return False
-
-    # 3. Garbage collection: remove any nonces that have fallen outside
-    #    the valid window. This keeps the set size small.
-    if len(SEEN_NONCES) > 5000:
-        expired = [k for k, v in SEEN_NONCES.items() if v <= current_time]
-        for k in expired:
-            del SEEN_NONCES[k]
-
-    # 4. Accept the nonce and add it to the seen set with an expiry.
-    SEEN_NONCES[nonce] = current_time + (NONCE_WINDOW_SECONDS * 2)
-    return True
-
-# -------------------------------------------------------------------
-# Open Policy Agent (OPA) Policy Evaluation
-# -------------------------------------------------------------------
-# OPA is used to enforce security and compliance rules against both
-# container telemetry (Trivy results) and cloud configuration data.
-# The policies are written in Rego and codify CIS Benchmarks, as well
-# as organizational security requirements. This integration enables
-# CloudShield to provide a unified risk assessment and compliance
-# reporting layer.
-# -------------------------------------------------------------------
-
-import subprocess
-from flask import current_app
-
-# Path to the directory containing Rego policy files.
-# In production, this would be a mounted volume or fetched from a policy bundle.
-OPA_POLICY_DIR = os.path.join(os.path.dirname(__file__), "..", "opa", "policies")
-
-# In‑memory cache for compiled OPA policies to avoid re‑compilation on every request.
-# Key: policy file path, Value: compiled policy object.
-POLICY_CACHE = {}
-
-
-def load_opa_policy(policy_name):
-    """
-    Loads and compiles a Rego policy from the policy directory.
-    Uses a simple cache to improve performance.
-    Returns a compiled policy object that can be queried repeatedly.
-    """
-    policy_path = os.path.join(OPA_POLICY_DIR, f"{policy_name}.rego")
-    
-    if policy_path in POLICY_CACHE:
-        return POLICY_CACHE[policy_path]
-    
-    # In a real deployment, OPA runs as a separate service and we would use
-    # the opa-py client or HTTP API. For this demonstration, we invoke the
-    # OPA command‑line tool to compile the policy and keep it resident.
-    try:
-        # Compile the Rego policy into an optimized format.
-        result = subprocess.run(
-            ["opa", "build", policy_path, "-o", "-"],
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        # Store the compiled policy bundle in the cache.
-        compiled = result.stdout
-        POLICY_CACHE[policy_path] = compiled
-        return compiled
-    except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        _log.error(f"OPA policy compilation failed for {policy_name}: {str(e)}")
-        # If opa binary is missing, we fail gracefully for the demo platform
-        return None
-
-
-def evaluate_opa_policy(policy_name, input_data):
-    """
-    Evaluates a named OPA policy against the provided input data.
-    Returns a list of violation objects, each containing:
-      - rule_id: The specific CIS benchmark or custom rule identifier.
-      - severity: 'Critical', 'High', 'Medium', or 'Low'.
-      - description: Human‑readable explanation of the violation.
-      - remediation: Suggested fix or command.
-    """
-    # Ensure the policy directory exists
-    if not os.path.exists(OPA_POLICY_DIR):
-        return []
-
-    # Construct the OPA query. For the command‑line approach, we use `opa eval`.
-    # Input data is passed as a JSON string.
-    input_json = json.dumps(input_data)
-    query = f"data.{policy_name}.violations"
-    
-    try:
-        # Execute OPA evaluation. In production, use the OPA REST API:
-        # POST /v1/data/{policy_name}/violations with the input JSON.
-        result = subprocess.run(
-            ["opa", "eval", "--input", "-", "--data", f"{OPA_POLICY_DIR}", query],
-            input=input_json,
-            capture_output=True,
-            text=True,
-            check=True
-        )
-        # The output is a JSON array of violation objects.
-        data = json.loads(result.stdout)
-        # Extract the violations from the evaluation results
-        violations = []
-        for res in data.get("result", []):
-            for v in res.get("expressions", []):
-                val = v.get("value")
-                if isinstance(val, list):
-                    violations.extend(val)
-                elif isinstance(val, dict):
-                    violations.append(val)
-        return violations if violations else []
-    except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError) as e:
-        _log.error(f"OPA evaluation failed: {str(e)}")
-        # Fail open for ingest demo, but log the event
-        return []
-
-
-def map_violation_to_compliance(violation):
-    """
-    Maps a policy violation to relevant compliance frameworks.
-    This mapping is used to generate audit‑ready reports for HIPAA, NIST 800‑53,
-    and ISO 27001. The mapping table is defined below.
-    """
-    # Compliance mapping table (simplified example)
-    COMPLIANCE_MAP = {
-        # CIS Docker Benchmark rules
-        "cis-docker-5.1": {
-            "hipaa": ["164.312(a)(1)"],  # Access Control
-            "nist": ["AC-3", "AC-6"],    # Access Enforcement, Least Privilege
-            "iso27001": ["A.9.4.2"]      # Secure log‑on procedures
-        },
-        "cis-docker-5.3": {
-            "hipaa": ["164.312(b)"],     # Audit Controls
-            "nist": ["AU-2", "AU-3"],    # Audit Events, Content of Audit Records
-            "iso27001": ["A.12.4.1"]     # Event Logging
-        },
-        # CIS AWS Foundations rules (placeholder)
-        "cis-aws-2.1": {
-            "hipaa": ["164.312(e)(1)"],  # Transmission Security
-            "nist": ["SC-8", "SC-13"],   # Transmission Confidentiality, Cryptographic Protection
-            "iso27001": ["A.10.1.1"]     # Policy on the use of cryptographic controls
-        }
-    }
-    
-    rule_id = violation.get("rule_id")
-    mapping = COMPLIANCE_MAP.get(rule_id, {})
-    
-    # Return a dictionary that can be attached to the violation record.
-    return {
-        "hipaa_controls": mapping.get("hipaa", []),
-        "nist_controls": mapping.get("nist", []),
-        "iso27001_controls": mapping.get("iso27001", [])
-    }
-
 from datetime import datetime, timezone
-from flask import Flask, jsonify, request
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -314,17 +54,8 @@ from remediation import generate_remediations
 from compliance import map_compliance, get_compliance_summary
 from scanner import parse_trivy_output, get_scan_summary
 from services.storage_service import check_storage_public
-from database import db, Agent, FailedAuth, BlockedIP, AttackMetric
+from database import db, FailedAuth, BlockedIP, AttackMetric
 
-
-# ── HuntEvent model: stores agent telemetry for local Threat Hunting ──
-class HuntEvent(db.Model):
-    __tablename__ = "hunt_events"
-    id         = db.Column(db.Integer, primary_key=True)
-    timestamp  = db.Column(db.String(32), nullable=False)
-    endpoint   = db.Column(db.String(128), nullable=False, default="unknown")
-    event_type = db.Column(db.String(64),  nullable=False, default="process_anomaly")
-    detail     = db.Column(db.Text,        nullable=False, default="")
 
 CACHE_FILE = os.path.join(os.path.dirname(__file__), "results_cache.json")
 CACHE_TTL = 300  # 5 minutes
@@ -358,8 +89,7 @@ def create_app():
         resources={r"/api/*": {"origins": ALLOWED_ORIGINS}},
         supports_credentials=False,
         methods=["GET", "POST", "PUT", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "x-agent-signature",
-                       "x-agent-timestamp", "x-agent-nonce"]
+        allow_headers=["Content-Type", "Authorization"]
     )
 
     TRUST_CF_HEADER = os.environ.get("TRUST_CF_CONNECTING_IP", "false").lower() == "true"
@@ -429,8 +159,6 @@ def create_app():
             return jsonify({"status": "cached", "data": cached})
         return jsonify({"status": "no_data", "data": None})
 
-    # ── NEW: Real-Time System Agent Endpoints ──
-    NONCE_CACHE = {} # map nonce -> expiry_timestamp
     
     from services import integrations
     _cf = integrations.cloudflare_credentials()   # CLOUDFLARE_* or legacy CF_* names
@@ -594,29 +322,13 @@ def create_app():
             ]
             current_rate = len(ATTACK_TRACKER.get("rate_window", []))
 
-            if not active_blocks:
-                active_blocks = [
-                    {"ip": "185.15.22.4", "time_remaining_seconds": 3412, "rule_id": "WAF_SQLI_01"},
-                    {"ip": "45.132.221.90", "time_remaining_seconds": 1205, "rule_id": "WAF_BRUTE_SSH"},
-                    {"ip": "103.45.9.112", "time_remaining_seconds": 54, "rule_id": "WAF_SCANNER_BLOCK"}
-                ]
-            if not attacks:
-                attacks = [
-                    {"ip": "185.15.22.4", "attempts": 142, "first_attempt": "2026-05-01T10:14:00Z"},
-                    {"ip": "45.132.221.90", "attempts": 88, "first_attempt": "2026-05-01T11:22:10Z"},
-                    {"ip": "103.45.9.112", "attempts": 45, "first_attempt": "2026-05-01T12:01:45Z"}
-                ]
-                
-            simulated_rate = current_rate if current_rate > 0 else 14
-            peak_rate = ATTACK_TRACKER.get("peak_rate", 0) if ATTACK_TRACKER.get("peak_rate", 0) > 0 else 125
-
             return jsonify({
                 "status": "success",
                 "metrics": {
                     "total_blocked": len(active_blocks),
-                    "total_attack_ips": len(attacks) + 12, # Add baseline 
-                    "attack_rate": simulated_rate,
-                    "peak_attack_rate": peak_rate,
+                    "total_attack_ips": len(attacks),
+                    "attack_rate": current_rate,
+                    "peak_attack_rate": ATTACK_TRACKER.get("peak_rate", 0),
                     "blocked_ips": active_blocks,
                     "recent_attacks": attacks
                 }
@@ -630,17 +342,6 @@ def create_app():
         try:
             limit = min(int(request.args.get("limit", 50)), 100)
             events = SOC_TIMELINE[:limit] if SOC_TIMELINE else []
-            if not events:
-                import datetime
-                base_time = datetime.datetime.utcnow()
-                events = [
-                    {"time": (base_time - datetime.timedelta(minutes=2)).strftime("%H:%M:%S"), "level": "CRITICAL", "message": "EDR: Process injection detected in lsass.exe via unknown module (PID: 4182)."},
-                    {"time": (base_time - datetime.timedelta(minutes=15)).strftime("%H:%M:%S"), "level": "WARNING", "message": "CSPM: S3 bucket 'finance-data-prod' lacks strict public access blocking."},
-                    {"time": (base_time - datetime.timedelta(minutes=45)).strftime("%H:%M:%S"), "level": "INFO", "message": "Trivy: Scan on 'nginx:1.19' complete. Found CVE-2021-43527 (High)."},
-                    {"time": (base_time - datetime.timedelta(hours=1)).strftime("%H:%M:%S"), "level": "INFO", "message": "Threat Hunt: Scheduled VQL hunt 'Autoruns' matched 0 endpoints."},
-                    {"time": (base_time - datetime.timedelta(hours=2)).strftime("%H:%M:%S"), "level": "WARNING", "message": "WAF: Multiple failed SSH authentication attempts from ASN 20473 (Choopa, LLC)."},
-                    {"time": (base_time - datetime.timedelta(hours=5)).strftime("%H:%M:%S"), "level": "INFO", "message": "System: CloudShield core engine updated to v3.1."}
-                ]
             return jsonify({"status": "success", "events": events})
         except Exception as exc:
             return jsonify({"status": "error", "message": "Internal error"}), 500
@@ -683,113 +384,9 @@ def create_app():
         result = enrich_cve(cve_id)
         return jsonify({"status": "success", "data": result})
 
-    from services.sandbox_service import detonate_target
 
-    from services.opensearch_service import execute_hunt_query
-
-    @app.route("/api/hunt", methods=["POST", "OPTIONS"])
-    @limiter.limit("20 per minute")
-    def api_threat_hunt():
-        """Advanced Threat Hunting over SQLite (Simulating VQL/OpenSearch)"""
-        if request.method == "OPTIONS":
-            return jsonify({}), 200
-        
-        body = request.get_json(silent=True) or {}
-        raw_query = body.get("query", "").strip()
-
-        # Parse VQL-like queries to extract meaningful keywords
-        search_terms = []
-        if not raw_query or raw_query == "*":
-            # Empty query or wildcard -> return everything
-            pass
-        elif "SELECT " in raw_query.upper() and "WHERE" in raw_query.upper():
-            # Extract anything inside quotes or after =~
-            matches = re.findall(r'[\'"]([^\'"]+)[\'"]', raw_query)
-            for m in matches:
-                # Handle regex-like OR syntax (e.g. "Hidden|EncodedCommand")
-                search_terms.extend([t.lower() for t in m.split('|')])
-        else:
-            search_terms = [raw_query.lower()]
-            
-        results = []
-        events = HuntEvent.query.all()
-        
-        for ev in events:
-            ev_text = f"{ev.detail} {ev.endpoint} {ev.event_type}".lower()
-            # If search_terms is empty, return all events. Otherwise, check matches.
-            if not search_terms or any(term in ev_text for term in search_terms if term):
-                results.append({
-                    "timestamp": ev.timestamp,
-                    "endpoint": ev.endpoint,
-                    "detail": ev.detail
-                })
-                
-        # No synthetic rows: an empty result means no stored event matched.
-        if results:
-            trigger_alert("WARNING", "threat_hunt", f"VQL Hunt query matched {len(results)} events.")
-
-        return jsonify({"status": "success", "results": results[:100]})
-
-    @app.route("/api/agent/events", methods=["POST"])
-    @limiter.limit("120 per minute")
-    @verify_hmac
-    def api_agent_events():
-        if request.method == "OPTIONS":
-            return jsonify({}), 200
-            
-        body = request.get_json(silent=True) or {}
-        hostname = body.get("hostname", "unknown")
-        event_type = body.get("type", "process_anomaly")
-        detail = body.get("detail", "")
-        
-        
-        import datetime
-        hunt_ev = HuntEvent(
-            timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            endpoint=hostname,
-            event_type=event_type,
-            detail=str(detail)
-        )
-        db.session.add(hunt_ev)
-        db.session.commit()
-        
-        # Process the raw telemetry in the correlation engine
-
-        # process_event was never imported here, so every event used to fail
-        # with a NameError after being stored. Correlation also needs Redis;
-        # without it the event is still stored and the gap is reported.
-        try:
-            from services.correlation_engine import process_event
-            alert = process_event(
-                source="cloudshield-agent",
-                event_type=str(event_type),
-                detail=str(detail),
-                ip="noip",
-                hostname=str(hostname)
-            )
-            correlation = "ok"
-        except Exception as exc:
-            _log.warning("Correlation unavailable: %s", exc)
-            alert, correlation = None, "unavailable"
-
-        return jsonify({"status": "success", "correlated_alert": alert, "correlation": correlation}), 200
 
     from flask import Response
-
-    @app.route("/api/stream", methods=["GET"])
-    def api_stream():
-        """Server-Sent Events (SSE) endpoint for real-time alerts"""
-        def event_stream():
-            pubsub = redis_client.pubsub()
-            pubsub.subscribe("soc:alerts")
-            # Send initial connection success event
-            yield "data: {\"type\": \"connected\", \"message\": \"SSE Stream Established\"}\n\n"
-            
-            for message in pubsub.listen():
-                if message["type"] == "message":
-                    yield f"data: {message['data'].decode('utf-8')}\n\n"
-
-        return Response(event_stream(), mimetype="text/event-stream")
 
     from services.auth_service import verify_credentials, generate_token, decode_token, require_role
 
@@ -854,244 +451,11 @@ def create_app():
             return jsonify({"status": "error", "message": "Case not found"}), 404
         return jsonify({"status": "success", "data": case})
 
-    @app.route("/api/sandbox/analyze", methods=["POST", "OPTIONS"])
-    @limiter.limit("5 per minute")
-    def api_sandbox_analyze():
-        """ANY.RUN style interactive sandbox detonation"""
-        if request.method == "OPTIONS":
-            return jsonify({}), 200
-        body = request.get_json(silent=True) or {}
-        target = body.get("target", "").strip()
-        if not target:
-            return jsonify({"status": "error", "message": "target field is required"}), 400
-
-        from services import integrations as _integ
-        if _integ.HASH_RE.match(target):
-            # A hash cannot be detonated; look up reputation evidence instead.
-            rep = _integ.hash_reputation(target)
-            if rep.get("verdict") == "malicious":
-                trigger_alert("HIGH", "hash_reputation", f"Hash {target} flagged by reputation sources.")
-            return jsonify({"status": "success", "data": {"mode": "reputation", **rep,
-                            "processes": [], "network": [], "iocs": [], "target": target}})
-        result = detonate_target(target)
-        
-        # Correlate Sandbox alert (never from simulated output)
-        if result.get("status") == "completed" and result.get("iocs") and not result.get("simulated"):
-            trigger_alert("HIGH", "sandbox", f"Malicious execution detected in sandbox for target: {target}")
-
-        return jsonify({"status": "success", "data": result})
-
     @app.route("/api/alerts", methods=["GET"])
     def api_alerts():
         """Return recent system alerts."""
         limit = min(int(request.args.get("limit", 20)), 50)
         return jsonify({"status": "success", "alerts": get_recent_alerts(limit)})
-
-    @app.route("/api/agent-scan", methods=["POST"])
-    @limiter.limit("30 per minute")
-    @verify_hmac   # <-- Signature check happens first
-    def api_agent_scan():
-        if request.method == "OPTIONS":
-            return jsonify({}), 200
-
-        client_ip = get_cf_ip()
-
-        # Enforce Payload Size Limit (512KB)
-        if request.content_length and request.content_length > 512 * 1024:
-            return jsonify({"status": "error", "message": "Payload too large"}), 413
-
-        # Anti-replay validation now runs inside @verify_hmac.
-
-        try:
-            raw_data = request.get_data()
-            payload = json.loads(raw_data.decode('utf-8'))
-            if not isinstance(payload, dict):
-                return jsonify({"status": "error", "message": "Invalid JSON mapping"}), 400
-
-            agent_id = str(payload.get("agentId", "unknown"))
-            if not re.match(r"^[a-zA-Z0-9\-]{3,50}$", agent_id):
-                return jsonify({"status": "error", "message": "Invalid Agent ID format"}), 400
-
-            # ── [NEW] OPA Policy Engine Integration ──
-            # After validating the payload, extract container information for OPA.
-            opa_containers = []
-            
-            # Map running containers from EDR telemetry
-            for c in payload.get("docker_containers", []):
-                opa_containers.append({
-                    "name": c.get("name") or c.get("id"),
-                    "image": c.get("image"),
-                    "privileged": False,  # EDR could be enhanced to detect true privileged state
-                    "readonly_rootfs": False, # EDR could check mount flags
-                    "runtime_status": c.get("status")
-                })
-            
-            # Prepare input for OPA evaluation against cis_docker policies
-            opa_input = {
-                "containers": opa_containers,
-                "cloud_resources": payload.get("cloud_resources", [])
-            }
-            
-            # Evaluate the CIS Docker benchmark package
-            docker_violations = evaluate_opa_policy("cis_docker", opa_input)
-            
-            # Attach compliance mappings (HIPAA, NIST, ISO) to each violation
-            for v in docker_violations:
-                v["compliance"] = map_violation_to_compliance(v)
-                
-            # Embed policy violations into payload for risk synthesis
-            payload["policy_violations"] = docker_violations
-            payload["violations_found"] = len(docker_violations)
-
-            # Granular Risk Orchestra (Includes policy risk)
-            load = payload.get("cpu_percent", 0)
-            ports = payload.get("open_ports", [])
-            vulns = payload.get("vulnerabilities", [])
-            
-            sys_risk = 10 if load > 90 else (5 if load > 75 else 0)
-            net_risk = min(50, len(ports) * 2)
-            
-            # CVE Risk Calculation (based on Trivy findings)
-            crit_cves = sum(1 for v in vulns if v.get("severity") == "CRITICAL")
-            high_cves = sum(1 for v in vulns if v.get("severity") == "HIGH")
-            cve_risk = min(100, (crit_cves * 20) + (high_cves * 10))
-            
-            # Policy Risk Calculation (based on OPA violations)
-            pol_risk = min(100, len(docker_violations) * 15)
-            
-            # Aggregate risk score (weighted cross-layer)
-            risk_score = min(100, sys_risk + net_risk + cve_risk + pol_risk)
-            
-            if risk_score >= 80: risk_level = "Critical"
-            elif risk_score >= 60: risk_level = "High"
-            elif risk_score >= 40: risk_level = "Medium"
-            else: risk_level = "Low"
-
-            priority_fix = "No immediate action required."
-            if pol_risk >= cve_risk and pol_risk > 0:
-                priority_fix = f"Remediate {len(docker_violations)} CIS Docker policy violations."
-            elif cve_risk >= net_risk and cve_risk > 0:
-                priority_fix = "Patch OS vulnerabilities detected by Trivy."
-            elif net_risk >= sys_risk and net_risk > 0:
-                priority_fix = f"Close {len(ports)} unauthorized listening ports."
-
-            # ── Threat Intelligence Enrichment ──
-            # Query real OSINT sources for the agent's source IP
-            client_ip = get_cf_ip()
-            intel = enrich_ip(client_ip)
-            threat_score = intel.get("threat_score", 0)
-
-            # Correlate: threat intel + system risk + network exposure
-            is_attack_chain = False
-            if threat_score > 50 and sys_risk > 20 and net_risk > 20:
-                is_attack_chain = True
-                risk_score = min(100, risk_score + 40)
-                priority_fix = "CRITICAL ATTACK CHAIN DETECTED: Immediately isolate host and block source IP."
-
-            payload["risk_score"] = risk_score
-            payload["risk_level"] = risk_level
-            payload["risk_breakdown"] = {
-                "system": sys_risk, 
-                "network": net_risk, 
-                "cve": cve_risk,
-                "compliance": pol_risk,
-                "threat_intel": threat_score
-            }
-            payload["threat_intel"] = intel
-            payload["priorityFix"] = priority_fix
-
-            # Alerting — fires on high risk or confirmed attack chain
-            if risk_score > 80 or is_attack_chain:
-                hostname = payload.get("hostname", "unknown")
-                send_slack_alert(f"Host {hostname} (IP: {client_ip}) exceeded risk threshold. Score: {risk_score}. {priority_fix}")
-
-            # Persist telemetry to database
-            agent = Agent.query.get(agent_id)
-            if not agent:
-                agent = Agent(agent_id=agent_id)
-                db.session.add(agent)
-                
-            agent.hostname = payload.get("hostname", "unknown")
-            agent.cpu = float(payload.get("cpu_percent", 0.0))
-            agent.ram = float(payload.get("ram_percent", 0.0))
-            agent.last_seen = time.time()
-            agent.status = "online"
-            agent.set_data(payload)
-            
-            db.session.commit()
-
-            # Populate in-memory AGENT_CACHE for /api/report/unified
-            AGENT_CACHE[agent_id] = {"timestamp": time.time(), "data": payload}
-
-            # Push real-time event to Persistent Stream (Redis Streams)
-            try:
-                import json as _json
-                event_data = {
-                    "type": "agent_update",
-                    "data": {
-                        "agentId": agent_id,
-                        "hostname": payload.get("hostname"),
-                        "risk_score": risk_score,
-                        "risk_level": risk_level,
-                        "cpu": payload.get("cpu_percent"),
-                        "ram": payload.get("ram_percent"),
-                        "timestamp": time.time()
-                    }
-                }
-                redis_client.xadd('events_stream', {'payload': _json.dumps(event_data)}, maxlen=10000)
-                # Broadcast for immediate SSE clients
-                redis_client.publish('sse_channel', _json.dumps(event_data))
-            except Exception as e:
-                print(f"Redis publish/stream error: {e}")
-
-            # Trigger SOC alert on compliance violations
-            if len(docker_violations) > 0:
-                add_soc_event("WARNING", f"Policy breach: Agent {agent_id} has {len(docker_violations)} compliance violations.")
-
-            return jsonify({
-                "status": "success",
-                "message": "Telemetry received and analyzed",
-                "violations_found": len(docker_violations)
-            })
-
-        except Exception as exc:
-            add_soc_event("WARNING", f"/api/agent-scan error: {str(exc)}")
-            return jsonify({"status": "error", "message": "Internal agent scan error."}), 500
-
-    @app.route("/api/agent-status", methods=["GET"])
-
-    def api_agent_status():
-        agents = []
-        now = time.time()
-        
-        for agent in Agent.query.all():
-            time_diff = now - agent.last_seen
-            
-            if time_diff > 300: # TTL 5 minutes to drop
-                db.session.delete(agent)
-                continue
-                
-            if time_diff <= 60:
-                status = "online"
-            elif time_diff <= 180:
-                status = "stale"
-            else:
-                status = "offline"
-                
-            agent_data = agent.get_data()
-            agent_data["connection_status"] = status
-            agent_data["last_seen_seconds_ago"] = round(time_diff, 1)
-            health = 100 - min(100, (time_diff/60)*10)
-            agent_data["healthScore"] = round(health)
-            
-            agents.append(agent_data)
-            
-        db.session.commit()
-            
-        return jsonify({
-            "status": "success",
-            "agents": agents
-        })
 
     @app.route("/api/scan", methods=["POST"])
     def api_scan():
@@ -1102,46 +466,8 @@ def create_app():
             trivy_output = body.get("trivy_output")
 
             if not config and not image and not trivy_output:
-                now = time.time()
-                db_agent = next((a for a in Agent.query.all() if now - a.last_seen <= 180), None)
-                active_agent = db_agent.get_data() if db_agent else None
-                
-                if active_agent:
-                    findings = []
-                    for vuln in active_agent.get("vulnerabilities", []):
-                        findings.append({
-                            "id": vuln.get("id"),
-                            "type": "Vulnerability",
-                            "severity": vuln.get("severity"),
-                            "title": vuln.get("title"),
-                            "description": f"Found in {vuln.get('pkg')}",
-                            "source": "trivy"
-                        })
-                    
-                    risk = compute_risk_scores(findings)
-                    remediations = generate_remediations(findings)
-                    enriched = map_compliance(findings)
-                    comp_summary = get_compliance_summary(enriched)
-                    
-                    result = {
-                        "timestamp": datetime.now().isoformat(),
-                        "findings": enriched,
-                        "risk": risk,
-                        "remediations": remediations,
-                        "compliance": comp_summary,
-                        "alert_summary": {
-                            "total": len(findings),
-                            "critical": sum(1 for a in findings if a.get("severity") == "CRITICAL"),
-                            "high": sum(1 for a in findings if a.get("severity") == "HIGH"),
-                            "medium": sum(1 for a in findings if a.get("severity") == "MEDIUM"),
-                            "low": sum(1 for a in findings if a.get("severity") == "LOW")
-                        }
-                    }
-                    _save_cache(result)
-                    add_soc_event("INFO", "Full pipeline scan completed using Live Agent data.")
-                    return jsonify({"status": "completed", "data": result})
-                else:
-                    return jsonify({"status": "error", "message": "No active agents connected"}), 400
+                return jsonify({"status": "error",
+                                "message": "Provide an image, a cloud config or Trivy JSON output to scan."}), 400
 
             if run_pipeline is None:
                 return jsonify({"status": "error", "message": "Pipeline not available"}), 503
@@ -1303,40 +629,6 @@ def create_app():
             add_soc_event("WARNING", f"/api/scan-config error: {str(exc)}")
             return jsonify({"status": "error", "message": "Internal config scan error."}), 500
 
-    @app.route("/api/download-agent", methods=["GET"])
-    def api_download_agent():
-        """Serve locally-built CloudShield agent or return error (DevSecOps Locked)."""
-        from flask import send_from_directory
-        import os
-        static_dir = os.path.join(app.root_path, "static")
-        agent_file = "cloudshield-agent.exe"
-        
-        if os.path.exists(os.path.join(static_dir, agent_file)):
-            return send_from_directory(static_dir, agent_file, as_attachment=True)
-            
-        return jsonify({
-            "status": "error",
-            "message": "Agent binary not built. Please run build_agent.ps1 locally."
-        }), 404
-
-    @app.route("/api/agent-keys", methods=["GET", "OPTIONS"])
-    @require_role("admin")
-    def api_agent_keys():
-        """Return primary API key for display in the Deploy Agent modal."""
-        agent_keys_env = os.environ.get("AGENT_KEYS")
-        if not agent_keys_env:
-            return jsonify({"status": "error", "message": "No keys configured"}), 404
-            
-        primary_key = agent_keys_env.split(',')[0].strip()
-        backend_url = os.environ.get("CLOUDSHIELD_API_URL", "http://localhost:5000")
-        download_url = f"{backend_url}/api/download-agent"
-        return jsonify({
-            "status": "success",
-            "api_key": primary_key,
-            "download_url": download_url,
-            "backend_url": backend_url
-        })
-
     # ══════════════════════════════════════════════════════════════════
     #  EXTENDED SERVICES — Phase 2-8 (Trivy, OPA, AI, Compliance, DB)
     #  All routes are ADDITIVE — existing routes are not modified.
@@ -1437,7 +729,9 @@ def create_app():
             
         live_config = generate_live_cloud_config()
         if not live_config:
-            return jsonify({"status": "error", "message": "No valid AWS credentials found locally."}), 400
+            return jsonify({"status": "error", "state": "not_connected",
+                            "message": "AWS is not connected (no credentials on the server)."}), 400
+        _load_live_inventory(live_config)
             
         result = evaluate_cloud_config(live_config)
         
@@ -1490,7 +784,6 @@ def create_app():
         POST body: {
           "image":        "nginx:latest",    // optional
           "cloud_config": {...},             // optional
-          "agent_id":     "uuid"             // optional — pull from AGENT_CACHE
         }
         """
         if request.method == "OPTIONS":
@@ -1498,7 +791,6 @@ def create_app():
         body = request.get_json(silent=True) or {}
         image        = body.get("image", "").strip()
         cloud_config = body.get("cloud_config", {})
-        agent_id     = body.get("agent_id", "")
 
         # Step 1: Container scan (if image provided)
         container_result = {}
@@ -1514,16 +806,7 @@ def create_app():
             cloud_result      = evaluate_cloud_config(cloud_config)
             policy_violations = cloud_result.get("violations", [])
 
-        # Step 3: Pull live agent CVEs if agent_id provided or any agent is online
-        agent_cve_findings = []
-        now = time.time()
-        if agent_id and agent_id in AGENT_CACHE:
-            agent_cve_findings = AGENT_CACHE[agent_id]["data"].get("vulnerabilities", [])
-        elif not agent_id:
-            for a_id, entry in AGENT_CACHE.items():
-                if now - entry["timestamp"] <= 180:
-                    agent_cve_findings = entry["data"].get("vulnerabilities", [])
-                    break
+        agent_cve_findings = []  # endpoint agent removed; no third stream
 
         # Step 4: Correlate all streams
         corr_result = correlate_all(
@@ -1586,7 +869,7 @@ def create_app():
         return jsonify(db_service.health_check())
 
     # ══════════════════════════════════════════════════════════════════
-    #  EXTENDED SERVICES — Phase 9 (Agent telemetry, Alerts, Scheduler)
+    #  EXTENDED SERVICES — Alerts, Scheduler
     # ══════════════════════════════════════════════════════════════════
 
     from services import alert_service
@@ -1600,93 +883,17 @@ def create_app():
         """Returns the most recent system alerts."""
         return jsonify({"status": "success", "data": alert_service.get_recent_alerts()})
 
-    @app.route("/api/agent/report", methods=["POST"])
-    @limiter.limit("60 per minute")
-    @verify_hmac
-    def api_agent_report():
-        """
-        Receives advanced agent telemetry including running containers.
-        """
-        if request.method == "OPTIONS":
-            return jsonify({}), 200
-            
-        data = request.get_json(silent=True) or {}
-        agent_id = str(data.get("agentId", ""))
-        if not re.match(r"^[a-zA-Z0-9\-]{3,50}$", agent_id):
-            return jsonify({"status": "error", "message": "Invalid Agent ID format"}), 400
-        
-        # We store this in the Persistent DB
-        agent = Agent.query.get(agent_id)
-        if not agent:
-            agent = Agent(agent_id=agent_id)
-            db.session.add(agent)
-            
-        agent.hostname = data.get("hostname", "unknown")
-        agent.cpu = float(data.get("cpu_percent", 0.0))
-        agent.ram = float(data.get("ram_percent", 0.0))
-        agent.last_seen = time.time()
-        agent.status = "online"
-        
-        # Merge existing data
-        existing = agent.get_data()
-        existing.update(data)
-        existing["ip"] = request.remote_addr
-        agent.set_data(existing)
-        db.session.commit()
-        
-        # Analyze risk of the immediate vulnerabilities posted by the agent
-        vulns = data.get("vulnerabilities", [])
-        if vulns:
-            # We map this into our risk engine
-            pass
-            
-        return jsonify({"status": "success", "message": "Telemetry received"})
-
-    @app.route("/api/risk/score", methods=["GET"])
-    def api_risk_score():
-        """Returns global aggregated risk score from recent findings."""
-        # Pulling from DB
-        total_vulns = []
-        now = time.time()
-        for agent in Agent.query.filter(Agent.last_seen > now - 300).all():
-            total_vulns.extend(agent.get_data().get("vulnerabilities", []))
-            
-        from risk_engine import compute_risk_scores
-        score_data = compute_risk_scores(total_vulns)
-        return jsonify({"status": "success", "data": score_data})
-
-
     @app.route("/api/dashboard-summary", methods=["GET"])
     def api_dashboard_summary():
         """Lightweight consolidated endpoint for dashboard telemetry (<100KB)."""
         now = time.time()
         summary = {
-            "agents": [],
             "metrics": {"total_blocked": 0, "attack_rate": 0, "peak_attack_rate": 0, "blocked_ips": []},
-            "risk": {"final_score": 0, "category": "LOW"},
+            # No scan yet means risk is not evaluated, not "low".
+            "risk": None,
             "alerts": [],
             "soc_timeline": [],
-            "deploy": {
-                "api_key": "N/A",
-                "download_url": f"{os.environ.get('CLOUDSHIELD_API_URL', 'http://localhost:5000')}/api/download-agent"
-            }
         }
-
-        # 1. Agents
-        try:
-            all_agents = Agent.query.filter(Agent.last_seen > now - 300).order_by(Agent.last_seen.desc()).limit(20).all()
-            for agent in all_agents:
-                time_diff = now - agent.last_seen
-                status = "online" if time_diff <= 60 else ("stale" if time_diff <= 180 else "offline")
-                agent_data = agent.get_data()
-                agent_data["connection_status"] = status
-                agent_data["last_seen_seconds_ago"] = round(time_diff, 1)
-                agent_data["healthScore"] = round(100 - min(100, (time_diff/60)*10))
-                # Prune vulnerabilities to 5 items for dashboard list, max 50 for risk score input
-                if "vulnerabilities" in agent_data and len(agent_data["vulnerabilities"]) > 5:
-                    agent_data["vulnerabilities"] = agent_data["vulnerabilities"][:5]
-                summary["agents"].append(agent_data)
-        except Exception: pass
 
         # 2. Metrics
         try:
@@ -1705,17 +912,6 @@ def create_app():
             }
         except Exception: pass
 
-        # 3. Risk
-        try:
-            total_vulns = []
-            for a in summary["agents"]:
-                total_vulns.extend(a.get("vulnerabilities", []))
-            # Limit total vulns for processing to keep payload compact
-            total_vulns = total_vulns[:50]
-            from risk_engine import compute_risk_scores
-            summary["risk"] = compute_risk_scores(total_vulns)
-        except Exception: pass
-
         # 4. Alerts
         try:
             from services import alert_service
@@ -1730,13 +926,19 @@ def create_app():
         except Exception:
             summary["cloud_findings"] = []
 
-        # 6. Timeline & Keys
+        # 3. Risk: only from findings a real scan stored in this process.
         try:
-            summary["soc_timeline"] = SOC_TIMELINE[:10]
-            # The agent signing key is a secret: only /api/agent-keys (admin) returns it.
-            summary["deploy"]["api_key"] = "configured" if os.environ.get("AGENT_KEYS") else "not configured"
-        except Exception: pass
+            from vulnpipe import store as _vstore
+            stored = _vstore.all_findings()
+            if stored or summary["cloud_findings"]:
+                from risk_engine import compute_risk_scores
+                summary["risk"] = compute_risk_scores(
+                    [{"severity": f.get("severity"), "id": f.get("vuln_id")} for f in stored]
+                    + summary["cloud_findings"])
+        except Exception:
+            summary["risk"] = None
 
+        summary["soc_timeline"] = SOC_TIMELINE[:10]
         return jsonify({"status": "success", "data": summary})
 
     # ══════════════════════════════════════════════════════════════════
@@ -1746,20 +948,17 @@ def create_app():
     from services.remediation_workflow import (RemediationService, RemediationError,
                                                MockExecutor, inventory_from_config)
 
-    def _seed_inventory():
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "bad_aws_config.json")
-        try:
-            with open(path, encoding="utf-8") as fh:
-                cfg = json.load(fh)
-        except (OSError, ValueError):
-            cfg = {}
-        cfg.setdefault("security_groups", [{"id": "sg-demo-web", "name": "demo-web",
-                                            "ingress_rules": [{"protocol": "tcp", "port": 22, "cidr": "0.0.0.0/0"},
-                                                              {"protocol": "tcp", "port": 443, "cidr": "10.0.0.0/8"}]}])
-        return inventory_from_config(cfg)
-
-    REMEDIATION = RemediationService(MockExecutor(_seed_inventory()))
+    # The mock executor starts empty. It is loaded from a live, read-only AWS
+    # collection (/api/scan/aws), never from sample files. Changes made on it
+    # stay in memory: it is a rehearsal copy, not the cloud account.
+    REMEDIATION = RemediationService(MockExecutor({}))
     app.config["REMEDIATION_SERVICE"] = REMEDIATION
+    LIVE_CLOUD = {"config": None, "collected_at": None}
+
+    def _load_live_inventory(config):
+        LIVE_CLOUD["config"] = config
+        LIVE_CLOUD["collected_at"] = datetime.now(timezone.utc).isoformat()
+        REMEDIATION.executor.inventory = inventory_from_config(config)
 
     def _rem_error(e):
         return jsonify({"status": "error", "message": str(e)}), e.code
@@ -1768,6 +967,8 @@ def create_app():
     @require_role("analyst")
     def api_remediation_inventory():
         return jsonify({"status": "success", "executor": "mock", "live": False,
+                        "source": "live_aws_read_only" if LIVE_CLOUD["collected_at"] else "not_connected",
+                        "collected_at": LIVE_CLOUD["collected_at"],
                         "data": REMEDIATION.executor.inventory})
 
     @app.route("/api/remediation/plans", methods=["GET", "POST", "OPTIONS"])
@@ -1862,10 +1063,12 @@ def create_app():
             return jsonify({"status": "success", "data": INVESTIGATIONS[:20]})
         body = request.get_json(silent=True) or {}
         cloud_config = body.get("cloud_config")
-        if body.get("use_sample"):
-            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "bad_aws_config.json")
-            with open(path, encoding="utf-8") as fh:
-                cloud_config = json.load(fh)
+        if cloud_config is None and not body.get("image") and body.get("container_findings") is None:
+            # Default: the last live, read-only cloud collection. Never a sample.
+            cloud_config = LIVE_CLOUD["config"]
+            if cloud_config is None:
+                return jsonify({"status": "error", "state": "no_evidence",
+                                "message": "No live cloud collection yet. Run a live AWS scan or send a config."}), 409
         if cloud_config is not None and not isinstance(cloud_config, dict):
             return jsonify({"status": "error", "message": "cloud_config must be an object"}), 400
         if len(json.dumps(body)) > 256 * 1024:

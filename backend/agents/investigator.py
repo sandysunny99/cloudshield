@@ -204,7 +204,7 @@ def _observe(inv, agent, tool, args, result, rec, why):
             case["findings"].append({"id": v.get("id"), "source": "container", "severity": v.get("severity"),
                                      "title": v.get("title") or v.get("id"), "resource": v.get("pkg", ""),
                                      "evidence": digest(v)})
-        if result.get("engine") == "osv-name-only":
+        if result.get("status") != "completed":
             case["coverage"]["gaps"].append({"service": "container", "resource": args["image"],
                                              "error": "versions_not_read"})
         inv.log(agent, tool, why, rec, {"vulnerabilities": len(vulns), "engine": result.get("engine")})
