@@ -73,7 +73,9 @@ def main():
         path = os.path.join(a.src, "evidence", run["evidence_id"] + ".json")
         with open(path, "rb") as fh:
             report = json.load(fh)
-        r = post(s, f"{api}/api/vuln/import", a.timeout, json={"kind": kind, "report": report, "image_id": image_id})
+        payload = json.dumps({"kind": kind, "report": report, "image_id": image_id}).encode("utf-8")
+        r = post(s, f"{api}/api/vuln/import", a.timeout, data=payload,
+                 headers={"Content-Type": "application/json"})
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
         data = body.get("data") or {}
         if r.status_code == 201 and data.get("status") == "completed":
@@ -81,7 +83,13 @@ def main():
                   f"stored as evidence {data.get('evidence_id', '')[:16]}")
         else:
             failed += 1
-            print(f"{kind}: HTTP {r.status_code} {data.get('status') or body.get('message', '')}")
+            detail = data.get("message") or data.get("status") or body.get("message", "")
+            if not body:
+                # Not from CloudShield: say who answered so a proxy or firewall block is visible.
+                via = "cloudflare" if r.headers.get("cf-ray") else (r.headers.get("server") or "unknown server")
+                snippet = " ".join(r.text[:160].split())
+                detail = f"non-JSON reply from {via}, {len(payload)} bytes sent: {snippet}"
+            print(f"{kind}: HTTP {r.status_code} {detail}")
     print(f"Done. In the dashboard, open Vulnerabilities > Findings for image {image_id[:19]}.")
     return 1 if failed else 0
 
