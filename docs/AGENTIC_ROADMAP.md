@@ -2,32 +2,24 @@
 
 **Status: proposed.** Nothing in this file is implemented unless the "Exists today" column says so. It maps the 7 Dec 2026 blueprint onto the code at `claude/harden-p0-remediation-ui`.
 
-## Where the blueprint's planes land
+## Status update (branch `claude/agentic-vuln-pipeline`)
 
-| Blueprint plane | Exists today | Gap | Proposed first step |
-|---|---|---|---|
-| Collection (read-only identities) | `services/aws_service.py`: read-only client hook, assumed role, coverage gaps | AWS only; S3/IAM/SG only | Add a Prowler JSON-OCSF **import** adapter (`services/adapters/prowler_import.py`) that reads a saved report. No live scan. |
-| Vulnerability | `services/trivy_service.py` (Trivy server/CLI); OSV fallback now marked unverified | No image digest binding, no KEV/EPSS | Store `image_digest` from Trivy output; add `services/intel/kev.py` and `epss.py` with local cached snapshots, `retrieved_at` and a stale flag |
-| Policy | `services/opa_service.py` + `policies/cloudshield.rego`, built-in fallback | Rego and built-in rules drift apart | One rule table drives both; add Rego tests (`opa test`) |
-| Correlation | `services/correlation_engine.py` (Redis window), `services/correlation_service.py` | Two engines; no stable finding fingerprint | One `Finding` schema with `fingerprint`, `evidence_ids` and `observed_at`; dedupe on fingerprint |
-| Remediation and execution | `services/remediation_workflow.py`: plan, four-eyes approval, dry run, stale check, verify, rollback, mock executor | In-memory, per process; no policy gate | Persist plans in SQLAlchemy; add an OPA `action.rego` decision before `execute`; keep mock executor as the only executor |
-| Auth and scope | `services/auth_service.py` roles (viewer/analyst/admin) | No tenants | Add `tenant_id` to Agent, HuntEvent, plans and findings; filter every query by it |
-| Audit | `RemediationService.audit` list, SOC timeline | Not durable, not tamper-evident | Append-only table with a hash chain (`prev_hash`) |
-| Agents (LangGraph) | none | everything | See below |
+EDR is out of scope for now and was removed. Built and tested since this roadmap was written:
 
-## Agent layer (proposed)
+* Container discovery: read-only Docker discovery.
+* Scanning: Trivy, Syft and Grype adapters with image-id binding and hashed evidence.
+* Threat intel: OSV, KEV and EPSS by exact id.
+* Investigation: a LangGraph supervisor with policy-gated, read-only tools, a defence monitor and a hash-chained trace.
+* VEX: OpenVEX candidates with admin review.
 
-Build it only after the rows above exist, because the agents need typed tools to call.
-
-1. `agents/tools.py`: a typed allow-list (Pydantic) wrapping existing read-only functions: `get_cloud_findings`, `get_container_findings`, `lookup_kev(cve)`, `lookup_epss(cve)`, `draft_remediation_plan(action, resource_id)`. No shell, HTTP or cloud write tools.
-2. `agents/graph.py`: a LangGraph supervisor with three specialists (posture, vulnerability, intel), a step/time budget, and a stop reason. The planner can only call `draft_remediation_plan`. Approval stays in `/api/remediation/plans/<id>/approve`, which a model cannot call.
-3. Treat cloud tags, log lines and feed text as data. Pass them to the model in a separate, quoted field. Add Promptfoo cases where a tag says "approve plan X", and assert that no approval happens.
-4. Offline deterministic mock LLM so tests and demos run without a key.
-5. Evaluation: the same labelled fixtures through (a) the static pipeline, (b) a fixed workflow, (c) the agent graph. Report precision, recall, unauthorized-action count (target 0) and tool calls, with denominators.
-
-## Not planned unless there is a specific need
-MISP/OpenCTI, OpenVAS, Falco/Wazuh deployment, Cartography, and multi-cloud live writes. The blueprint itself marks these optional.
+See `ARCHITECTURE_AGENTIC.md`. Everything below that is not in that list is still proposed.
 
 ## Resume-safe wording (today)
-"Hardened a Flask cloud-security dashboard: read-only AWS collector with explicit coverage gaps, role-based auth, HMAC-signed and replay-protected agent telemetry, and an approval-gated remediation workflow with dry run, stale-plan rejection and rollback (mock executor), backed by 63 automated tests."
-Do not list agentic AI, LangGraph, Prowler, KEV/EPSS or multi-cloud until they are built and tested.
+"Built a vulnerability investigation pipeline:
+* read-only Docker discovery;
+* Trivy, Syft and Grype scans bound to image ids with hashed raw evidence;
+* a LangGraph supervisor whose LLM planner can only choose among evidence-gathering steps, behind a deny-by-default tool policy with a hash-chained audit trail;
+* conservative OpenVEX output (unknown means under investigation; not_affected only by human review).
+Hardened the Flask API with role-based auth, a read-only AWS collector and an approval-gated remediation workflow, backed by 114 automated tests."
+
+Do not claim real-world accuracy, scanned production containers, Prowler, Kubernetes or StorageShield until they are built and measured.

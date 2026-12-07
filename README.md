@@ -1,142 +1,77 @@
-# 🛡️ CloudShield — AI-Augmented Unified Cloud & Container Security Platform
+# CloudShield
 
-CloudShield is an advanced, production-grade **DevSecOps** platform designed to provide a unified, single-pane-of-glass view for enterprise security. It bridges the gap between local endpoint security and cloud infrastructure by combining real-time **Endpoint Detection & Response (EDR)**, **Cloud Security Posture Management (CSPM)**, **Container Vulnerability Scanning**, and **Advanced Threat Hunting (VQL)** into one seamless ecosystem.
+CloudShield is a vulnerability and cloud security dashboard. It finds the containers a Docker engine is running, scans their images with Trivy, Syft and Grype, and links every finding to the raw report it came from. A bounded LangGraph investigation then checks advisories, the SBOM and threat intelligence, and proposes an OpenVEX status for each finding. It also checks AWS configuration read-only and runs an approval-gated remediation workflow on a rehearsal copy.
 
-Built with enterprise compliance and modern architectures in mind, CloudShield natively maps all findings to **CIS Benchmarks**, **NIST 800-53**, **ISO 27001**, and **HIPAA**.
+It shows only what it collected. When something is missing, it says so: "Docker not connected", "scanner not installed", "not evaluated". See [docs/REAL_DATA_CONTRACT.md](docs/REAL_DATA_CONTRACT.md).
 
----
+> Endpoint detection (the EDR agent, threat hunting and the malware sandbox) was removed in December 2026 so the project can focus on vulnerabilities and cloud security. It remains in git history.
 
-## 🏗️ Detailed Architecture & Data Flow
+## What works today
 
-CloudShield employs a decoupled, highly scalable architecture with a serverless frontend and a robust Python REST API, supported by embedded databases and high-performance caching layers.
+| Area | What it does | Code |
+|---|---|---|
+| Container discovery | Read-only `docker ps` and `docker inspect` through an allow-list. Environment variables, labels and host paths are not collected. | `backend/vulnpipe/docker_collector.py` |
+| Scanning | Trivy (CVEs), Syft (SBOM), Grype (cross-check on the SBOM). Each scan is bound to the image id, and its raw output is stored under its SHA-256. Reports made elsewhere can be imported and are labelled as imported. | `backend/vulnpipe/scanners.py` |
+| Investigation | LangGraph supervisor with researcher, container-analyzer, threat-intel and verifier roles. The LLM (NVIDIA or OpenAI) chooses only among the steps whose evidence is missing. Tool calls pass a deny-by-default policy (OPA if `OPA_URL` is set). Every step goes into a hash-chained trace. | `backend/vulnpipe/graph.py`, `policy.py`, `trace.py` |
+| VEX | Conservative candidates: conflicts and gaps give `under_investigation`. `not_affected` is set only by admin review, and `fixed` only after a verified new image. OpenVEX export includes validation. | `backend/vulnpipe/vex.py` |
+| Advisories | OSV, CISA KEV and FIRST EPSS, queried by exact CVE or GHSA id only. | `backend/vulnpipe/advisories.py` |
+| Cloud posture | Read-only AWS collector (S3, IAM, security groups) with coverage gaps, plus OPA and built-in policies. | `backend/services/aws_service.py`, `opa_service.py` |
+| Remediation | Plan, four-eyes approval, dry run, execute on an in-memory copy, verify, roll back. Nothing is written to AWS. | `backend/services/remediation_workflow.py` |
+| Access | JWT roles (viewer, analyst, admin). Admins approve assets and review VEX. | `backend/services/auth_service.py` |
 
-```mermaid
-graph TD
-    subgraph Frontend [Vercel - Serverless Edge]
-        UI[Vite SPA Dashboard]
-        UI -->|REST / JSON| Gateway
-    end
+Not done yet: reachability analysis, Kubernetes, Prowler import, StorageShield malware scanning, and evaluation on real images. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md) and [docs/ARCHITECTURE_AGENTIC.md](docs/ARCHITECTURE_AGENTIC.md). No scan of a real container has been recorded yet: [docs/REAL_CONTAINER_VERIFICATION.md](docs/REAL_CONTAINER_VERIFICATION.md).
 
-    subgraph Backend [Render - Gunicorn/Flask]
-        Gateway[API Gateway / Router]
-        Gateway --> CSPM[AWS/GCP Scanner]
-        Gateway --> Trivy[Container Vuln Scanner]
-        Gateway --> Sandbox[Malware Detonation]
-        Gateway --> Hunt[Threat Hunt Engine]
-        Gateway --> Metrics[SOC & Metrics Engine]
-        
-        CSPM -.-> Boto3[(Live AWS Configs)]
-        Trivy -.-> OSV[(OSV.dev / NVD)]
-    end
+## Run it locally (with Docker)
 
-    subgraph Endpoints [Local User Environments]
-        Agent[EDR Agent / Python psutil]
-        Agent -- HMAC Signed Telemetry --> Gateway
-    end
-
-    subgraph Storage [Embedded / Local]
-        Gateway --> DB[(SQLite / SQLAlchemy)]
-        Gateway --> Memory[(In-Memory Cache)]
-    end
-```
-
-### 🔄 The Data Flow
-1. **Endpoint Telemetry:** The local EDR agent (`cloudshield_agent.py`) actively monitors running processes. When an anomaly is detected (e.g., encoded PowerShell execution), it extracts the exact `exe_path` and `cmdline`, signs the payload via HMAC, and pushes it to the Render API.
-2. **Threat Hunting:** The API stores these events. When an analyst runs a VQL query from the dashboard, the backend parses the `SELECT * FROM ... WHERE ...` syntax, executes a regex-based keyword extraction, and queries the database to return real-time fleet matches.
-3. **Cloud Auditing:** When a CSPM scan is triggered, the backend utilizes `boto3` to securely pull live IAM configurations, S3 ACLs, and EC2 Security Group rules, evaluating them against embedded OPA-style policy rules.
-
----
-
-## 🛠️ Technology Stack
-
-| Domain | Technologies Used |
-|--------|-------------------|
-| **Frontend** | Vanilla JS, HTML5, CSS3, Vite, Vercel |
-| **Backend API** | Python 3.10+, Flask, Gunicorn, Render |
-| **Database/ORM** | SQLite (Production Fallback), SQLAlchemy |
-| **Cloud Integration**| `boto3` (AWS API Integration) |
-| **Vulnerability DB** | Trivy, OSV.dev Database (National Vulnerability DB) |
-| **Endpoint Agent** | Python `psutil`, `requests`, `hmac` |
-
----
-
-## 🌟 Comprehensive Feature Set
-
-### ☁️ Cloud Security Posture Management (CSPM)
-- **Live AWS Auditing:** Dynamically fetches and evaluates real cloud configurations.
-- **IAM Policy Analysis:** Detects missing MFA requirements and overly permissive inline policies.
-- **S3 / Storage Audit:** Assesses bucket ACLs, encryption status, and public exposure risks.
-- **EC2 Security Groups:** Identifies unrestricted ingress rules (e.g., SSH open to `0.0.0.0/0`).
-
-### 🐳 Container Security
-- **Trivy / OSV Integration:** Scans Docker and OCI images for known vulnerabilities.
-- **CVSS Scoring:** Automatically categorizes vulnerabilities by Critical, High, Medium, and Low severities.
-
-### 🔬 SOC & Advanced Threat Intelligence
-- **Threat Hunting (VQL):** Advanced Velociraptor Query Language syntax parser mapping over SQLite. Execute queries like `SELECT * FROM Windows... WHERE CommandLine =~ "Hidden"` across the entire fleet.
-- **Attack Dashboard:** Real-time WAF edge block metrics, spoofing origin tracking, and rolling attack rate visualizations.
-- **SOC Event Stream:** Live, severity-coded security event log documenting system changes, detections, and automated mitigations.
-- **Security Alerts:** Correlated alerts combining agent telemetry and cloud scan results.
-
-### 💻 Endpoint Detection & Response (EDR)
-- **Local Agent:** Lightweight, non-intrusive Python agent mapping execution path anomalies.
-- **HMAC Authentication:** Cryptographically verified agent-to-backend communication preventing rogue telemetry injection.
-- **Fleet Management:** Monitor all connected endpoints with dynamic health scoring.
-
-### ☢️ Malware Sandbox Detonation
-- **Hybrid Detonation Engine:** Analyzes suspicious URLs, IPs, and file hashes. 
-- **Process Tree Mapping:** Visualizes execution chains (simulated in free-tier environments).
-- **IOC Extraction:** Automatic identification of Indicators of Compromise.
-
----
-
-## 🚀 Deployment & Local Setup
-
-### 1. Live Production URLs
-- **Dashboard (Frontend):** [cloudshield-vtah.vercel.app](https://cloudshield-vtah.vercel.app)
-- **API (Backend):** [cloudshield-tya3.onrender.com](https://cloudshield-tya3.onrender.com)
-
-*Note: The repository includes a global `vercel.json` and a root `package.json` to properly intercept and route GitHub CI/CD pushes to the `/frontend` directory, preventing build crashes on duplicate Vercel hooks.*
-
-### 2. Local Setup: Backend (Flask API)
 ```bash
 cd backend
 pip install -r requirements.txt
-python app.py
-```
-> The API will be available at `http://localhost:5000`
+export JWT_SECRET=$(python -c "import secrets;print(secrets.token_urlsafe(48))")
+export CLOUDSHIELD_ADMIN_PASSWORD='...' CLOUDSHIELD_ANALYST_PASSWORD='...'
+python app.py                    # http://localhost:5000
 
-### 3. Local Setup: Frontend (Vite)
-```bash
-cd frontend
+cd ../frontend
 npm install
-npm run dev
+VITE_API_URL=http://localhost:5000 npm run dev   # http://localhost:5173
 ```
-> The Dashboard will be available at `http://localhost:5173`
 
-### 4. Running the EDR Agent
+Install Trivy, Syft and Grype on the same host to scan. Without them, scans report `scanner_unavailable`.
+
+## Hosting
+
+* Frontend: Vercel (`cloudshield-vtah.vercel.app`).
+* API: Render (`cloudshield-tya3.onrender.com`, see `render.yaml`). Render has no Docker engine, so use **Import a scanner report** there.
+
+Set these keys in Render's Environment tab only:
+
+* `JWT_SECRET` and the user passwords.
+* Optional: `NVIDIA_API_KEY`, `METADEFENDER_API_KEY`, `VIRUSTOTAL_API_KEY`, `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, `OPA_URL`.
+
+## Main API routes
+
+| Method | Path | Role |
+|---|---|---|
+| GET | `/api/vuln/status` | analyst |
+| GET | `/api/vuln/assets?refresh=1` | analyst |
+| POST | `/api/vuln/assets/<id>/approve` | admin |
+| POST, GET | `/api/vuln/scans` | analyst |
+| POST | `/api/vuln/import` | analyst |
+| GET | `/api/vuln/findings` | analyst |
+| POST, GET | `/api/vuln/investigations` | analyst |
+| GET | `/api/vuln/vex`, `/api/vuln/vex/export` | analyst |
+| POST | `/api/vuln/vex/<finding>/review` | admin |
+| POST | `/api/vuln/fix-check` | analyst |
+| POST | `/api/scan/cloud`, `/api/scan/aws` | public with a posted config / analyst for live AWS |
+| * | `/api/remediation/*` | analyst drafts, admin approves and executes |
+
+## Tests
+
 ```bash
-cd agent
-pip install psutil requests
-python cloudshield_agent.py
+cd backend && python -m pytest tests/
 ```
-> The agent auto-connects to the production backend by default. To point it to a local backend, set the `CLOUDSHIELD_API_URL` environment variable.
 
----
+The tests use synthetic fixtures only. They check parsing, policy and decision rules, not real-world accuracy.
 
-## 📡 API Reference Guide
+## License
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/api/agent-scan` | Receives HMAC-verified agent telemetry. |
-| `POST` | `/api/scan/cloud` | Executes cloud misconfiguration policy scans. |
-| `POST` | `/api/scan/container`| Scans container images for vulnerabilities via OSV.dev. |
-| `POST` | `/api/hunt` | Executes VQL Threat Hunting queries. |
-| `POST` | `/api/analyze/risk` | Processes sandbox detonations. |
-| `GET`  | `/api/security-metrics`| Retrieves WAF attack metrics and rolling logs. |
-| `GET`  | `/api/soc-timeline` | Retrieves the live SOC event stream. |
-
----
-
-## 📄 License
-This project is licensed under the MIT License — See the [LICENSE](./LICENSE) file for details.
+MIT. See [LICENSE](./LICENSE). Third-party tools are listed in [docs/THIRD_PARTY_REUSE.md](docs/THIRD_PARTY_REUSE.md).
