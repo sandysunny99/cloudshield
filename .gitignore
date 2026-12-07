@@ -38,4 +38,5 @@ backend/instance/kev_cache.json
 
 # Real verification output and CI tool downloads
 verification/
+results/
 .tools/
