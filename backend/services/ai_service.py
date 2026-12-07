@@ -17,6 +17,32 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 OPENAI_API_URL = os.environ.get("OPENAI_API_URL", "https://api.openai.com/v1/chat/completions")
 OPENAI_MODEL   = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
 
+# NVIDIA API catalog (OpenAI-compatible). Used when NVIDIA_API_KEY is set and
+# OPENAI_API_KEY is not. Model is configurable; check build.nvidia.com for ids.
+NVIDIA_API_KEY = os.environ.get("NVIDIA_API_KEY", "")
+NVIDIA_API_URL = os.environ.get("NVIDIA_API_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
+NVIDIA_MODEL   = os.environ.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")
+
+
+def llm_provider():
+    """Return (name, url, key, model) for the configured LLM, or None."""
+    if OPENAI_API_KEY:
+        return ("openai", OPENAI_API_URL, OPENAI_API_KEY, OPENAI_MODEL)
+    if NVIDIA_API_KEY:
+        return ("nvidia", NVIDIA_API_URL, NVIDIA_API_KEY, NVIDIA_MODEL)
+    return None
+
+
+def _parse_json_reply(text: str) -> dict:
+    """Models without JSON mode may wrap JSON in prose or fences."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        return json.loads(text[start:end + 1])
+
 _ai_cache: dict = {}   # keyed by findings fingerprint
 
 
@@ -98,35 +124,38 @@ def analyze_risk(findings: list, risk_score: dict) -> dict:
         if time.time() - cached["_ts"] < 300:   # 5-min cache
             return cached["data"]
 
-    if not OPENAI_API_KEY:
+    provider = llm_provider()
+    if not provider:
         return _no_key_analysis(findings, risk_score)
+    prov_name, api_url, api_key, model = provider
 
     prompt = _build_prompt(findings, risk_score)
 
     try:
         headers = {
-            "Authorization": f"Bearer {OPENAI_API_KEY}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type":  "application/json"
         }
         body = {
-            "model": OPENAI_MODEL,
+            "model": model,
             "messages": [
                 {"role": "system", "content": "You are a senior cloud/container security analyst. Return only structured JSON."},
                 {"role": "user",   "content": prompt}
             ],
             "temperature": 0.2,
             "max_tokens": 1000,
-            "response_format": {"type": "json_object"}
         }
+        if prov_name == "openai":
+            body["response_format"] = {"type": "json_object"}
 
-        resp = requests.post(OPENAI_API_URL, headers=headers, json=body, timeout=30)
+        resp = requests.post(api_url, headers=headers, json=body, timeout=45)
         resp.raise_for_status()
         data = resp.json()
 
         raw_text = data["choices"][0]["message"]["content"]
-        analysis = json.loads(raw_text)
-        analysis["_source"]  = "openai"
-        analysis["_model"]   = OPENAI_MODEL
+        analysis = _parse_json_reply(raw_text)
+        analysis["_source"]  = prov_name
+        analysis["_model"]   = model
         analysis["_ts"]      = time.time()
         analysis["_cached"]  = False
 

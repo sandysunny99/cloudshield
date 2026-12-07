@@ -1,6 +1,7 @@
 /* CloudShield Dashboard v3 — SaaS Production */
 
-const API_BASE = window.location.origin.includes('localhost') ? 'http://localhost:5000' : 'https://cloudshield-tya3.onrender.com';
+const API_BASE = import.meta.env.VITE_API_URL ||
+    (window.location.origin.includes('localhost') ? 'http://localhost:5000' : 'https://cloudshield-tya3.onrender.com');
 import { initSecureUI } from './secure.js';
 initSecureUI(API_BASE);
 
@@ -1630,7 +1631,16 @@ window.detonateSandbox = async function() {
         });
         const data = await res.json();
         
-        if(data.status === "success") {
+        if(data.status === "success" && data.data.mode === "reputation") {
+            const d = data.data;
+            const src = (d.sources || []).map(x => "<div>" + escapeHtml(x.source) + ": " +
+                (x.configured === false ? "not configured" : x.error ? "error " + escapeHtml(x.error) :
+                 x.found === false ? "not found" : escapeHtml(String(x.detected ?? 0)) + " / " + escapeHtml(String(x.engines ?? "?")) + " engines") + "</div>").join("");
+            document.getElementById("sandbox-process-tree").innerHTML = "<div class='notice'><strong>Hash reputation: " + escapeHtml(d.verdict.replace('_', ' ')) + ".</strong> A hash is looked up, not executed.</div>";
+            document.getElementById("sandbox-network").innerHTML = src;
+            document.getElementById("sandbox-iocs").innerHTML = "<div>" + escapeHtml(d.hash) + "</div>";
+            showToast("Hash lookup complete: " + d.verdict.replace('_', ' '), d.verdict === "malicious" ? "error" : "info");
+        } else if(data.status === "success") {
             const processes = data.data.processes.map(p => "<div style='margin-bottom:4px'>└─ " + escapeHtml(p) + "</div>").join("") || "<div style='color:var(--text-muted)'>No suspicious processes detected.</div>";
             const network = data.data.network.map(n => "<div style='color:var(--color-critical)'>⚠️ " + escapeHtml(n) + "</div>").join("") || "<div style='color:var(--text-muted)'>No outbound connections.</div>";
             const iocs = data.data.iocs.map(i => "<div>" + escapeHtml(i) + "</div>").join("");
@@ -2301,7 +2311,7 @@ window.fetchAgentTelemetry = async function() {
 
         updateStatusBar();
     } catch (e) {
-        showToast("❌ Something went wrong", "error");
+        window.CS.reportBackendDown(e);
     }
 };
 

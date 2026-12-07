@@ -23,9 +23,17 @@ services:
         value: "off"
       - key: ALLOWED_ORIGINS
         value: https://cloudshield-vtah.vercel.app,http://localhost:5173
-      - key: CF_API_TOKEN
+      - key: ALLOWED_ORIGIN_PATTERNS
+        value: ^https://cloudshield-vtah-git-[a-z0-9-]+-sandeeps-projects-653b8856\.vercel\.app$
+      - key: CLOUDFLARE_API_TOKEN
         sync: false
-      - key: CF_ZONE_ID
+      - key: CLOUDFLARE_ACCOUNT_ID
         sync: false
-      - key: CF_ACCOUNT_ID
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: METADEFENDER_API_KEY
+        sync: false
+      - key: VIRUSTOTAL_API_KEY
+        sync: false
+      - key: Wazuh_Cloud_API_KEY
         sync: false

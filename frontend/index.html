@@ -48,6 +48,9 @@
                 <button id="btn-export-report" class="btn btn-outline" onclick="exportReport()" aria-label="Download full security report JSON">
                     Export Report
                 </button>
+                <button class="btn btn-outline" id="btn-investigations-panel" aria-label="Open investigations">
+                    Investigations
+                </button>
                 <button class="btn btn-outline" id="btn-remediation-panel" aria-label="Open remediation approvals">
                     Remediation
                 </button>
@@ -83,6 +86,17 @@
     </div>
 
     <main id="dashboard-main">
+        <!-- Investigations: bounded agent with read-only tools -->
+        <section id="investigations-panel" class="section config-panel hidden">
+            <div class="panel-head">
+                <div>
+                    <h2 class="section-title">Investigations</h2>
+                    <p class="config-description">The investigation agent picks its next tool from the evidence it has, ranks findings with reasons, and stops with a stated reason. It can draft fixes but never approve or apply them.</p>
+                </div>
+            </div>
+            <div id="investigations-body"></div>
+        </section>
+
         <!-- Remediation approvals (plan -> approve -> dry run -> execute on mock) -->
         <section id="remediation-panel" class="section config-panel hidden">
             <div class="panel-head">

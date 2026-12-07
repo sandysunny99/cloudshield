@@ -84,6 +84,7 @@ function promptSignIn(reason, onSuccess) {
             renderSessionChip();
             if (onSuccess) onSuccess();
             if (!document.getElementById('remediation-panel')?.classList.contains('hidden')) loadRemediation();
+            if (!document.getElementById('investigations-panel')?.classList.contains('hidden')) loadInvestigations();
         } catch (err) {
             dlg.querySelector('#cs-signin-error').textContent = err.message;
         }
@@ -212,18 +213,137 @@ async function remCall(url, payload) {
     }
 }
 
+// ── Investigations (agent) panel ────────────────────────────────────────────
+
+const PRIO_CLASS = { P1: 'status-stale', P2: 'status-approved', P3: '' };
+
+async function loadInvestigations(runSample = false) {
+    const body = document.getElementById('investigations-body');
+    if (!body) return;
+    if (!currentUser()) {
+        body.innerHTML = `<div class="empty-state"><p>Investigations need a signed-in analyst or admin.</p>
+            <button class="btn btn-primary" id="inv-signin">Sign in</button></div>`;
+        body.querySelector('#inv-signin').onclick = () => promptSignIn('Sign in to run investigations.', () => loadInvestigations());
+        return;
+    }
+    body.innerHTML = `<div class="loading-state">${runSample ? 'Investigating…' : 'Loading…'}</div>`;
+    try {
+        let latest;
+        if (runSample) {
+            const r = await authFetch(`${API}/api/investigations`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ use_sample: true, objective: 'Assess the sample AWS configuration' }),
+            });
+            if (!r.ok) throw new Error(`Server returned ${r.status}`);
+            latest = (await r.json()).data;
+        } else {
+            const r = await authFetch(`${API}/api/investigations`);
+            if (!r.ok) throw new Error(`Server returned ${r.status}`);
+            latest = ((await r.json()).data || [])[0];
+        }
+        const integ = await authFetch(`${API}/api/integrations/status`).then(r => r.ok ? r.json() : null).catch(() => null);
+        renderInvestigation(latest, integ && integ.data);
+    } catch (err) {
+        body.innerHTML = `<div class="notice notice-error"><strong>Could not load investigations.</strong> ${esc(err.message)}</div>`;
+    }
+}
+
+function renderIntegrations(st) {
+    if (!st) return '';
+    const row = (name, ok, extra) => `<li><span class="dot ${ok ? 'dot-on' : ''}"></span>${esc(name)}
+        <span class="muted small">${ok ? 'configured' : 'not configured'}${extra ? ' · ' + esc(extra) : ''}</span></li>`;
+    return `<ul class="integrations">
+        ${row('LLM narrative', st.llm.configured, st.llm.provider ? `${st.llm.provider} ${st.llm.model}` : '')}
+        ${row('MetaDefender', st.metadefender.configured)}
+        ${row('VirusTotal', st.virustotal.configured)}
+        ${row('Cloudflare', st.cloudflare.configured, `mode ${st.cloudflare.mode}`)}
+        ${row('Wazuh Cloud', st.wazuh_cloud.configured, 'console API, no alerts')}
+    </ul>`;
+}
+
+function renderInvestigation(c, integ) {
+    const body = document.getElementById('investigations-body');
+    const head = `<div class="inv-toolbar">
+            <button class="btn btn-primary" id="inv-run">Investigate sample AWS config</button>
+            <span class="muted small">Read-only tools. The agent can draft fixes but cannot approve or apply them.</span>
+        </div>${renderIntegrations(integ)}`;
+    if (!c) {
+        body.innerHTML = head + '<div class="empty-state"><p>No investigations yet.</p></div>';
+    } else {
+        const steps = c.timeline.map(t => `<li>
+            <div class="tl-head"><span class="role-tag">${esc(t.agent)}</span> <code>${esc(t.decision)}</code>
+                ${t.tool_call ? `<span class="muted small">#${t.tool_call.seq} · ${t.tool_call.effect} · ${t.tool_call.ms} ms</span>` : ''}</div>
+            <div class="small">${esc(t.rationale)}</div>
+            ${t.observation ? `<div class="mono muted">${esc(JSON.stringify(t.observation))}</div>` : ''}
+        </li>`).join('');
+        const findings = c.findings.slice(0, 15).map(f => `<tr>
+            <td><span class="status ${PRIO_CLASS[f.priority] || ''}">${esc(f.priority)}</span></td>
+            <td>${esc(f.title)}<div class="muted small">${esc(f.resource)}</div></td>
+            <td>${esc(f.severity)}</td>
+            <td class="small">${esc((f.priority_reasons || []).join(', '))}</td>
+            <td class="small">${esc(f.exposure || '—')}</td></tr>`).join('');
+        const plans = c.plans.map(p => `<li><code>${esc(p.id)}</code> ${esc(p.title)} · ${esc(p.resource_id)} · <span class="status">${esc(p.status)}</span></li>`).join('');
+        const s = c.summary;
+        body.innerHTML = head + `
+            <div class="inv-summary">
+                <div><div class="muted small">Case</div><code>${esc(c.id)}</code></div>
+                <div><div class="muted small">Stopped because</div>${esc(c.stop_reason.replace('_', ' '))}</div>
+                <div><div class="muted small">Findings</div>${s.findings} <span class="muted small">(${s.p1} P1, ${s.p2} P2)</span></div>
+                <div><div class="muted small">Tool calls</div>${c.tool_calls}</div>
+                <div><div class="muted small">Coverage</div>${s.coverage_complete ? 'complete' : 'has gaps'}</div>
+            </div>
+            <div class="inv-grid">
+                <div><h3 class="sub-title">Timeline</h3><ol class="timeline">${steps}</ol></div>
+                <div>
+                    <h3 class="sub-title">Prioritised findings</h3>
+                    <table class="data-table"><thead><tr><th>Priority</th><th>Finding</th><th>Severity</th><th>Reasons</th><th>State</th></tr></thead>
+                        <tbody>${findings || '<tr><td colspan="5" class="muted">No findings.</td></tr>'}</tbody></table>
+                    <h3 class="sub-title">Drafted fixes (need approval)</h3>
+                    ${plans ? `<ul class="plain-list">${plans}</ul><button class="btn btn-sm btn-outline" id="inv-open-rem">Review in Remediation</button>`
+                            : '<p class="muted small">None drafted.</p>'}
+                </div>
+            </div>
+            <p class="muted small">Evidence hash ${esc(c.evidence_hash)} · planner: ${esc(c.planner)}${c.intel && c.intel.fixture ? ' · KEV data is a synthetic fixture' : ''}</p>`;
+        body.querySelector('#inv-open-rem')?.addEventListener('click', openRemediation);
+    }
+    body.querySelector('#inv-run').onclick = () => loadInvestigations(true);
+}
+
+function openInvestigations() {
+    document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
+    document.getElementById('investigations-panel')?.classList.remove('hidden');
+    loadInvestigations();
+}
+
 function openRemediation() {
     document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
     document.getElementById('remediation-panel')?.classList.remove('hidden');
     loadRemediation();
 }
 
+let backendDownShown = false;
+function reportBackendDown(err) {
+    // One clear notice instead of an error toast every 5 seconds.
+    const el = document.getElementById('sb-system-status');
+    if (el) el.textContent = 'Backend unreachable';
+    if (backendDownShown) return;
+    backendDownShown = true;
+    const bar = document.createElement('div');
+    bar.className = 'notice notice-error';
+    bar.innerHTML = `<strong>Can't reach the CloudShield API at ${esc(API)}.</strong>
+        It may be waking up (Render's free tier takes about a minute), not deployed, or not allowing this site's address (CORS).
+        Live data appears once it responds.`;
+    document.getElementById('dashboard-main')?.prepend(bar);
+    console.warn('CloudShield API unreachable', err);
+}
+
 export function initSecureUI(apiBase) {
     API = apiBase;
-    window.CS = { authFetch, promptSignIn, signOut, currentUser, openRemediation };
+    window.CS = { authFetch, promptSignIn, signOut, currentUser, openRemediation, openInvestigations, reportBackendDown };
     const start = () => {
         renderSessionChip();
         document.getElementById('btn-remediation-panel')?.addEventListener('click', openRemediation);
+        document.getElementById('btn-investigations-panel')?.addEventListener('click', openInvestigations);
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
     else start();
