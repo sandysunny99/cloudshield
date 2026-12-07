@@ -130,6 +130,34 @@ class TestIngest(Base):
         self.assertEqual(run["status"], "identity_mismatch")
         self.assertEqual(store.all_findings(), [])
 
+    def test_containerd_store_id_matched_through_repo_digest(self):
+        # Docker 29's containerd store names the image by its index digest (IMG);
+        # Syft reports the config digest (IMG2) and lists IMG among repo digests.
+        sbom = syft_sbom(image=IMG2)
+        sbom["source"]["metadata"]["repoDigests"] = ["example/app@" + IMG]
+        run = self.ingest("syft", sbom, image=IMG)
+        self.assertEqual(run["status"], "completed")
+        self.assertEqual(run["image_id"], IMG)
+        self.assertEqual(run["reported_image_id"], IMG2)
+        self.assertEqual(run["identity_via"], "repo_digest")
+        self.assertEqual(len(scanners.sbom_packages(IMG)), 2)
+        g = grype_report([gmatch(CVE_PY, "jinja2", "3.1.2")])
+        g["source"]["target"] = {"imageID": IMG2, "manifestDigest": IMG}
+        self.assertEqual(self.ingest("grype", g, image=IMG)["status"], "completed")
+        self.assertEqual(store.all_findings()[0]["image_id"], IMG)
+
+    def test_unrelated_repo_digest_is_still_a_mismatch(self):
+        sbom = syft_sbom(image=IMG2)
+        sbom["source"]["metadata"]["repoDigests"] = ["example/app@sha256:" + "c" * 64, "not-a-digest"]
+        run = self.ingest("syft", sbom, image=IMG)
+        self.assertEqual(run["status"], "identity_mismatch")
+        self.assertIsNone(store.get("images", IMG))
+
+    def test_direct_match_records_identity_via_image_id(self):
+        run = self.ingest("trivy", trivy_report())
+        self.assertEqual(run["identity_via"], "image_id")
+        self.assertNotIn("reported_image_id", run)
+
     def test_report_without_image_id_rejected(self):
         bad = trivy_report()
         bad["Metadata"].pop("ImageID")

@@ -137,12 +137,15 @@ def main():
     summary["scan_job"] = {k: (job or {}).get(k) for k in ("job_id", "status", "queued_at", "finished_at", "error")}
     summary["runs"] = [{k: run.get(k) for k in ("scanner", "status", "image_id", "tool_version", "evidence_id",
                                                 "finding_count", "package_count", "distro", "db", "coverage",
-                                                "ms", "message")} for run in runs]
+                                                "ms", "message", "identity_via", "reported_image_id")} for run in runs]
     by = {run["scanner"]: run for run in runs}
     checks.add("REAL-03", "Trivy, Syft and Grype completed on the approved image",
                all(by.get(s, {}).get("status") == "completed" for s in ("trivy", "syft", "grype"))
                and all(by[s]["image_id"] == image_id for s in by),
-               ", ".join(f"{s}={by.get(s, {}).get('status', 'missing')}" for s in ("trivy", "syft", "grype")))
+               ", ".join(f"{s}={by.get(s, {}).get('status', 'missing')}"
+                         + (f" (reported {by[s]['reported_image_id'][:19]}, via {by[s].get('identity_via') or 'none'})"
+                            if by.get(s, {}).get("reported_image_id") else "")
+                         for s in ("trivy", "syft", "grype")) + f"; expected {image_id[:19]}")
 
     # REAL-04: every run's raw output is stored under its SHA-256 and still matches it.
     ev_ok, ev = True, []

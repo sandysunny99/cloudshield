@@ -27,6 +27,21 @@ def norm_image_id(image_id):
     return image_id if image_id.startswith("sha256:") else "sha256:" + image_id
 
 
+def _digest_aliases(*values):
+    """Other names a report gives the same image: a manifest digest and the
+    digests in repo digests such as "python@sha256:...". Docker 29 with the
+    containerd image store gives an image the id of its index or manifest, while
+    Syft and Grype report the config digest; the repo digests tie the two."""
+    out = set()
+    for v in values:
+        for item in v if isinstance(v, (list, tuple)) else [v]:
+            if isinstance(item, str) and "sha256:" in item:
+                d = norm_image_id(item[item.index("sha256:"):])
+                if re.fullmatch(r"sha256:[0-9a-f]{64}", d):
+                    out.add(d)
+    return out
+
+
 def _age_days(ts):
     try:
         return (datetime.now(timezone.utc) - datetime.fromisoformat(ts.replace("Z", "+00:00"))).total_seconds() / 86400
@@ -120,6 +135,7 @@ def parse_trivy(report):
         "tool_version": (report.get("Trivy") or {}).get("Version"),
         "created_at": report.get("CreatedAt"),
         "repo_digests": meta.get("RepoDigests") or [], "repo_tags": meta.get("RepoTags") or [],
+        "aliases": _digest_aliases(meta.get("RepoDigests") or []),
         "coverage": {"os": f"{os_info.get('Family', '')} {os_info.get('Name', '')}".strip() or None,
                      "os_eosl": bool(os_info.get("EOSL")),
                      "result_classes": sorted({r.get("Class") for r in report.get("Results") or [] if r.get("Class")}),
@@ -139,6 +155,7 @@ def parse_syft(sbom):
              "purl": a.get("purl"), "paths": [l.get("path") for l in a.get("locations") or [] if l.get("path")][:5]}
             for a in sbom.get("artifacts") or []]
     return {"image_id": image_id, "tool": "syft",
+            "aliases": _digest_aliases(src_meta.get("manifestDigest"), src_meta.get("repoDigests") or []),
             "tool_version": (sbom.get("descriptor") or {}).get("version"),
             "distro": sbom.get("distro") or {}, "packages": pkgs}
 
@@ -147,7 +164,9 @@ def parse_grype(report, expected_image_id=None):
     if not isinstance(report, dict) or "matches" not in report:
         raise ReportRejected("Not a Grype JSON report")
     target = (report.get("source") or {}).get("target") or {}
-    image_id = norm_image_id(target.get("imageID") if isinstance(target, dict) else None) or norm_image_id(expected_image_id)
+    if not isinstance(target, dict):
+        target = {}
+    image_id = norm_image_id(target.get("imageID")) or norm_image_id(expected_image_id)
     if not image_id:
         raise ReportRejected("Grype report cannot be bound to an image id")
     items = []
@@ -165,6 +184,7 @@ def parse_grype(report, expected_image_id=None):
         })
     desc = report.get("descriptor") or {}
     return {"image_id": image_id, "tool": "grype", "tool_version": desc.get("version"),
+            "aliases": _digest_aliases(target.get("manifestDigest"), target.get("repoDigests") or []),
             "db": desc.get("db"), "items": items}
 
 
@@ -233,16 +253,27 @@ def ingest(kind, raw_bytes, provenance, expected_image_id=None, run_id=None, col
         parsed = parse_grype(doc, expected_image_id)
     else:
         raise ReportRejected("kind must be trivy, syft or grype")
-    if expected_image_id and parsed["image_id"] != norm_image_id(expected_image_id):
-        return {"run_id": run_id, "scanner": kind, "status": "identity_mismatch",
-                "image_id": norm_image_id(expected_image_id), "reported_image_id": parsed["image_id"],
-                "message": "Report describes a different image; no findings recorded."}
+    expected = norm_image_id(expected_image_id)
+    identity_via = "image_id"
+    reported = parsed["image_id"]
+    if expected and reported != expected:
+        if expected not in parsed.get("aliases", ()):
+            return {"run_id": run_id, "scanner": kind, "status": "identity_mismatch",
+                    "image_id": expected, "reported_image_id": reported,
+                    "message": "Report describes a different image; no findings recorded."}
+        # Same image under the containerd store: the report names its config
+        # digest and lists the expected id among its manifest or repo digests.
+        parsed["image_id"] = expected
+        identity_via = "repo_digest"
     evidence = store.save_evidence(raw_bytes, "sbom" if kind == "syft" else "vuln_report", kind,
                                    parsed.get("tool_version"), parsed["image_id"], provenance,
                                    collected_at=collected_at or parsed.get("created_at"))
     run = {"run_id": run_id, "scanner": kind, "image_id": parsed["image_id"], "status": "completed",
            "provenance": provenance, "tool_version": parsed.get("tool_version"),
-           "evidence_id": evidence["evidence_id"], "completed_at": store.now()}
+           "evidence_id": evidence["evidence_id"], "completed_at": store.now(),
+           "identity_via": identity_via}
+    if reported != parsed["image_id"]:
+        run["reported_image_id"] = reported
     if kind == "syft":
         run["package_count"] = len(parsed["packages"])
         run["distro"] = {k: parsed["distro"].get(k) for k in ("id", "versionID", "prettyName") if parsed["distro"].get(k)}
