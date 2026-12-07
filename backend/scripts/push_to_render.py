@@ -11,6 +11,11 @@ run, and posts its raw report to POST /api/vuln/import, in that order.
 The password comes from CLOUDSHIELD_PUSH_PASSWORD, or is asked for. It is never
 printed or written anywhere. Use an analyst account: import needs no more.
 
+With --slim, a Grype report is cut down to the fields CloudShield reads (ids,
+severities, fixes, packages, image digests) before it is sent. Use it when a
+proxy in front of the API, such as Cloudflare on Render, rejects the full
+report. The full report stays in <from>/evidence with its SHA-256 id.
+
 Render stores imported findings labelled "imported". Its free plan has no
 persistent disk, so imported data is lost when the service restarts.
 """
@@ -38,12 +43,37 @@ def post(session, url, timeout, **kw):
             time.sleep(10)
 
 
+def slim_grype(report):
+    """Keep only what vulnpipe.scanners.parse_grype reads."""
+    target = (report.get("source") or {}).get("target")
+    target = target if isinstance(target, dict) else {}
+    desc = report.get("descriptor") or {}
+    matches = []
+    for m in report.get("matches") or []:
+        v, a = m.get("vulnerability") or {}, m.get("artifact") or {}
+        fix = v.get("fix") or {}
+        matches.append({
+            "vulnerability": {"id": v.get("id"), "severity": v.get("severity"), "namespace": v.get("namespace"),
+                              "dataSource": v.get("dataSource"),
+                              "fix": {"versions": fix.get("versions") or [], "state": fix.get("state")}},
+            "relatedVulnerabilities": [{"id": r.get("id")} for r in m.get("relatedVulnerabilities") or [] if r.get("id")],
+            "artifact": {"name": a.get("name"), "version": a.get("version"), "purl": a.get("purl"),
+                         "type": a.get("type"),
+                         "locations": [{"path": l.get("path")} for l in (a.get("locations") or [])[:1]]},
+        })
+    return {"descriptor": {"name": desc.get("name"), "version": desc.get("version"), "db": desc.get("db")},
+            "source": {"type": (report.get("source") or {}).get("type"),
+                       "target": {k: target.get(k) for k in ("imageID", "manifestDigest", "repoDigests") if target.get(k)}},
+            "matches": matches}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Push verification reports to a CloudShield API.")
     ap.add_argument("--api", required=True, help="API base URL, https only (http allowed for localhost)")
     ap.add_argument("--user", default="analyst")
     ap.add_argument("--from", dest="src", default="verification", help="folder written by real_verify.py")
     ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--slim", action="store_true", help="send only the Grype fields CloudShield reads")
     a = ap.parse_args()
 
     api = a.api.rstrip("/")
@@ -73,6 +103,8 @@ def main():
         path = os.path.join(a.src, "evidence", run["evidence_id"] + ".json")
         with open(path, "rb") as fh:
             report = json.load(fh)
+        if a.slim and kind == "grype":
+            report = slim_grype(report)
         payload = json.dumps({"kind": kind, "report": report, "image_id": image_id}).encode("utf-8")
         r = post(s, f"{api}/api/vuln/import", a.timeout, data=payload,
                  headers={"Content-Type": "application/json"})
@@ -89,6 +121,8 @@ def main():
                 via = "cloudflare" if r.headers.get("cf-ray") else (r.headers.get("server") or "unknown server")
                 snippet = " ".join(r.text[:160].split())
                 detail = f"non-JSON reply from {via}, {len(payload)} bytes sent: {snippet}"
+                if kind == "grype" and not a.slim and r.status_code == 403:
+                    detail += " (try again with --slim)"
             print(f"{kind}: HTTP {r.status_code} {detail}")
     print(f"Done. In the dashboard, open Vulnerabilities > Findings for image {image_id[:19]}.")
     return 1 if failed else 0
