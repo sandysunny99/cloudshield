@@ -100,10 +100,12 @@ def main():
     r = c.get("/api/vuln/assets?refresh=1", headers=analyst).get_json()
     found = {x["container_id"] for x in r["data"] if x.get("present", True)}
     expected = docker_ps_ids()
+    summary["discovery_errors"] = r.get("errors") or []
     checks.add("REAL-01", "Discovery matches docker ps",
                r["docker"]["state"] == "connected" and found == expected and bool(expected),
                f"docker={r['docker']['state']}, discovered={len(found)}, docker ps={len(expected)}, "
-               f"missing={len(expected - found)}, extra={len(found - expected)}")
+               f"missing={len(expected - found)}, extra={len(found - expected)}, errors={len(r.get('errors') or [])}, "
+               f"engine={r['docker'].get('server_version')}")
     target = next((x for x in r["data"] if x.get("name") == a.container), None)
     if not target:
         checks.add("REAL-01b", "Target container discovered", False, f"no running container named {a.container}")

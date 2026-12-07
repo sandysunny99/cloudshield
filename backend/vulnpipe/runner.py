@@ -57,7 +57,14 @@ def build_argv(name, **slots):
         val = slots[key]
         if not isinstance(val, str) or not re.fullmatch(pat, val) or ".." in val:
             raise CommandRefused(f"Value for {key} rejected")
-    return [part.format(**slots) for part in argv]
+    # Plain substitution, not str.format: Go templates such as "{{json .}}" must
+    # reach docker unchanged (str.format would turn them into "{json .}").
+    out = []
+    for part in argv:
+        for key, val in slots.items():
+            part = part.replace("{" + key + "}", val)
+        out.append(part)
+    return out
 
 
 def available(binary):

@@ -87,6 +87,13 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(argv[:2], ["trivy", "image"])
         self.assertEqual(argv[-1], IMG)
 
+    def test_go_templates_reach_docker_unchanged(self):
+        # Found by the first real run: str.format turned "{{json .}}" into "{json .}",
+        # so docker printed that literal text and discovery saw no containers.
+        for name in ("docker_version", "docker_ps", "docker_ps_all"):
+            self.assertIn("{{json .}}", runner.build_argv(name), name)
+        self.assertEqual(runner.build_argv("syft_image", image_id=IMG)[1], "docker:" + IMG)
+
 
 class TestDocker(unittest.TestCase):
     def test_cli_missing_is_reported_not_faked(self):
