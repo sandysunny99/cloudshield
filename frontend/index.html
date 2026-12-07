@@ -37,7 +37,7 @@
                     Export Report
                 </button>
                 <button class="btn btn-outline" id="btn-investigations-panel" aria-label="Open investigations">
-                    Investigations
+                    Cloud investigation
                 </button>
                 <button class="btn btn-outline" id="btn-remediation-panel" aria-label="Open remediation approvals">
                     Remediation
@@ -54,9 +54,9 @@
             <span class="sb-sep">|</span>
             <span class="sb-item">Global Risk: <strong id="sb-global-risk" style="padding: 0.1rem 0.4rem; border-radius: 4px; background: var(--bg-primary);">—</strong></span>
             <span class="sb-sep">|</span>
-            <span class="sb-item">Agents: <strong id="sb-agent-count">—</strong></span>
+            <span class="sb-item">Assets: <strong id="sb-agent-count">—</strong></span>
             <span class="sb-sep">|</span>
-            <span class="sb-item">Active Threats: <strong id="sb-threat-count">—</strong></span>
+            <span class="sb-item">Open findings: <strong id="sb-threat-count">—</strong></span>
             <span class="sb-sep">|</span>
             <span class="sb-item">Last Scan: <span id="sb-last-scan">N/A</span></span>
             <span class="sb-sep">|</span>
@@ -64,13 +64,24 @@
                 Alerts (<span id="sb-alert-count">0</span>)
             </span>
             <span class="sb-flex"></span>
-            <span class="sb-item sb-hint">Press <kbd>Enter</kbd> to scan &bull; <kbd>Esc</kbd> to close panels</span>
+            <span class="sb-item sb-hint"><kbd>Esc</kbd> closes panels</span>
             <span class="sb-sep">|</span>
             <span class="sb-item" style="color:var(--text-muted);font-size:0.72rem"> <span id="sb-last-updated">—</span></span>
         </div>
     </div>
 
     <main id="dashboard-main">
+        <!-- Container vulnerabilities: real discovery, scans, investigation, VEX -->
+        <section id="vuln-panel" class="section config-panel hidden">
+            <div class="panel-head">
+                <div>
+                    <h2 class="section-title">Container vulnerabilities</h2>
+                    <p class="config-description">Containers the backend can see, scanned with Trivy, Syft and Grype. Each finding links to the raw report it came from. The investigation agents check advisories, the SBOM and threat intel, then propose a VEX status; unclear cases stay under investigation.</p>
+                </div>
+            </div>
+            <div id="vuln-body"></div>
+        </section>
+
         <!-- Investigations: bounded agent with read-only tools -->
         <section id="investigations-panel" class="section config-panel hidden">
             <div class="panel-head">
@@ -87,7 +98,7 @@
             <div class="panel-head">
                 <div>
                     <h2 class="section-title">Remediation approvals</h2>
-                    <p class="config-description">Draft a fix, have a second admin approve it, preview it with a dry run, then apply it to the mock inventory. Every step is recorded.</p>
+                    <p class="config-description">Draft a fix, have a second admin approve it, preview it with a dry run, then apply it to an in-memory copy of the last live AWS collection. Nothing is written to AWS. Every step is recorded.</p>
                 </div>
             </div>
             <div id="remediation-body"></div>
@@ -313,8 +324,8 @@
     </main>
 
     <footer>
-        <p>CloudShield v3 &mdash; AI-Augmented Unified Cloud &amp; Container Security Platform</p>
-        <p style="margin-top:0.3rem;font-size:0.72rem;color:var(--text-muted);">Keyboard: <kbd style="font-family:monospace;background:rgba(255,255,255,0.08);padding:0.1rem 0.3rem;border-radius:3px;">Enter</kbd> Run Scan &bull; <kbd style="font-family:monospace;background:rgba(255,255,255,0.08);padding:0.1rem 0.3rem;border-radius:3px;">Esc</kbd> Close Panel</p>
+        <p>CloudShield &mdash; vulnerability and cloud security. Agentic investigation is read-only and evidence-bound.</p>
+        <p style="margin-top:0.3rem;font-size:0.72rem;color:var(--text-muted);">Keyboard: <kbd style="font-family:monospace;background:rgba(255,255,255,0.08);padding:0.1rem 0.3rem;border-radius:3px;">Esc</kbd> Close Panel</p>
     </footer>
 
     <div id="toast-container" class="toast-container"></div>

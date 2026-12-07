@@ -4,6 +4,8 @@ const API_BASE = import.meta.env.VITE_API_URL ||
     (window.location.origin.includes('localhost') ? 'http://localhost:5000' : 'https://cloudshield-tya3.onrender.com');
 import { initSecureUI } from './secure.js';
 initSecureUI(API_BASE);
+import { initVulnUI } from './vuln.js';
+initVulnUI(API_BASE);
 
 // ── Severity / Source colours ──
 const SEVERITY_COLORS = { CRITICAL:'#ef4444', HIGH:'#f97316', MEDIUM:'#eab308', LOW:'#22c55e' };
