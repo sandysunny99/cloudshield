@@ -1,6 +1,6 @@
 # Agentic CloudShield: roadmap mapped onto the current code
 
-**Status: proposed.** Nothing in this file is implemented unless the "Exists today" column says so. It maps the 7 Dec 2026 blueprint onto the code at `claude/harden-p0-remediation-ui`.
+**Status: partly built.** See the status update below; anything not listed there is proposed.
 
 ## Status update (branch `claude/agentic-vuln-pipeline`)
 
@@ -12,7 +12,7 @@ EDR is out of scope for now and was removed. Built and tested since this roadmap
 * Investigation: a LangGraph supervisor with policy-gated, read-only tools, a defence monitor and a hash-chained trace.
 * VEX: OpenVEX candidates with admin review.
 
-See `ARCHITECTURE_AGENTIC.md`. Everything below that is not in that list is still proposed.
+See `ARCHITECTURE_AGENTIC.md`. The rest of the blueprint is still proposed; the earlier plane-by-plane table is in git history and its open items are listed under "Proposed next steps" in `ARCHITECTURE_AGENTIC.md`.
 
 ## Resume-safe wording (today)
 "Built a vulnerability investigation pipeline:
