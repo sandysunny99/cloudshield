@@ -1,7 +1,8 @@
 name: CI
 
-# Three jobs:
+# Four jobs:
 #   tests        - the backend unit tests (synthetic fixtures only)
+#   postgres     - the vulnerability store's SQL backend on a real Postgres
 #   policy       - the Rego tool policy under real OPA, compared with the Python copy
 #   real-scan    - checks REAL-01 to REAL-07 against a real Docker engine and real
 #                  Trivy, Syft and Grype, on one public image started for the purpose
@@ -46,6 +47,34 @@ jobs:
       - name: Unit tests
         working-directory: backend
         run: python -m pytest tests/ -q
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only-not-secret
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt pytest
+      - name: Store tests on Postgres
+        working-directory: backend
+        env:
+          VULNPIPE_TEST_PG_URL: postgresql://postgres:ci-only-not-secret@localhost:5432/postgres
+        run: python -m pytest tests/test_store_sql.py -v
 
   policy:
     runs-on: ubuntu-latest

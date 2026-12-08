@@ -52,6 +52,7 @@ class TestStoreAcrossProcesses(unittest.TestCase):
         got = {k for k in keys if store.get("cases", k) is not None}
         self.assertEqual(got, keys)
 
+    @unittest.skipIf(store.backend() == "sql", "counts JSON-file saves")
     def test_batch_saves_once(self):
         calls = []
         real = store._save

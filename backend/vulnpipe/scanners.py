@@ -320,7 +320,11 @@ def run_live(image_id, scanners=("trivy", "syft", "grype")):
                 runs.append({"run_id": rid, "scanner": name, "image_id": image_id, "status": "skipped",
                              "message": "Grype scans the Syft SBOM; run Syft first."})
                 continue
-            path = os.path.join(store.base_dir(), "evidence", img["sbom_evidence_id"] + ".json")
+            path = store.evidence_path(img["sbom_evidence_id"])
+            if not path:
+                runs.append({"run_id": rid, "scanner": name, "image_id": image_id, "status": "failed",
+                             "message": "The stored SBOM is missing or fails its hash check."})
+                continue
             res = runner.run("grype_sbom", timeout=SCAN_TIMEOUT, sbom_path=path)
         else:
             res = runner.run(f"{name}_image", timeout=SCAN_TIMEOUT, image_id=image_id)

@@ -61,6 +61,16 @@ grype sbom:syft.json -o json --file grype.json
 
 Imported findings are labelled `imported`.
 
+## Every 6 hours (GitHub Actions)
+
+`.github/workflows/scheduled-scan.yml` runs the same checks every 6 hours and on demand (Actions, Scheduled scan, Run workflow). Set in the repository settings:
+
+- variable `SCAN_IMAGES`: comma-separated public images, default `python:3.11-slim`. Each must have a `sleep` binary.
+- variable `CLOUDSHIELD_API_URL`: for example `https://cloudshield-tya3.onrender.com`
+- secret `CLOUDSHIELD_PUSH_PASSWORD`: the analyst password on that API
+
+Without the last two, results are kept only as a 14-day artifact. To keep imported data across Render restarts, give the API a Postgres database through `VULNPIPE_DATABASE_URL`.
+
 ## Results
 
 Record each run here: date (UTC), container and image id (redacted if needed), tool versions, database dates, evidence SHA-256 values, finding counts and limitations.
