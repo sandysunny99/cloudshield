@@ -70,6 +70,9 @@ def main():
 
     # Isolated store, rules-only planner (no LLM keys on a verification box), real KEV feed.
     os.environ["VULNPIPE_DIR"] = store_dir
+    os.environ.pop("VULNPIPE_DATABASE_URL", None)  # never write a verification run into a shared database
+    if os.environ.get("DATABASE_URL", "").startswith(("postgres://", "postgresql")):
+        os.environ.pop("DATABASE_URL")
     os.environ["CLOUDSHIELD_AGENT_PLANNER"] = "rules"
     os.environ.pop("KEV_ALLOW_FIXTURE", None)
     os.environ.setdefault("JWT_SECRET", os.urandom(32).hex())

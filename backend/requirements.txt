@@ -19,3 +19,4 @@ redis>=5.0.0
 PyJWT>=2.8.0
 langgraph>=1.0,<2
 packaging>=23
+psycopg[binary]>=3.1
