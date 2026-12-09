@@ -67,6 +67,24 @@ def slim_grype(report):
             "matches": matches}
 
 
+def enrich(s, api, timeout):
+    """Ask the API to refresh CVE records and EPSS for the CVEs it has detected. Only CVE ids leave the API."""
+    r = post(s, f"{api}/api/intel/cves/refresh", max(timeout, 180), json={},
+             headers={"Content-Type": "application/json"})
+    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    d = body.get("data") or {}
+    if r.status_code == 200:
+        print(f"intel: {d.get('detected', 0)} detected CVEs, fetched {d.get('fetched', 0)} records "
+              f"{d.get('outcomes', {})}, {d.get('remaining', 0)} left for the next run, "
+              f"EPSS stored {(d.get('epss') or {}).get('stored', 0)}")
+        return 0
+    if r.status_code in (409, 429):
+        print(f"intel: skipped, {body.get('message', '')}")
+        return 0
+    print(f"intel: HTTP {r.status_code} {body.get('message', '')}")
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description="Push verification reports to a CloudShield API.")
     ap.add_argument("--api", required=True, help="API base URL, https only (http allowed for localhost)")
@@ -76,17 +94,21 @@ def main():
     ap.add_argument("--slim", action="store_true", help="send only the Grype fields CloudShield reads")
     ap.add_argument("--investigate", type=int, default=0, metavar="N",
                     help="after a clean import, ask the API's agent to assess the top N findings (1-50)")
+    ap.add_argument("--enrich-only", action="store_true",
+                    help="import nothing; ask the API to fetch public CVE records and EPSS for detected CVEs")
     a = ap.parse_args()
 
     api = a.api.rstrip("/")
     if not (api.startswith("https://") or api.startswith(("http://localhost", "http://127.0.0.1"))):
         raise SystemExit("--api must be https (http only for localhost)")
-    with open(os.path.join(a.src, "summary.json")) as fh:
-        summary = json.load(fh)
-    image_id = (summary.get("image") or {}).get("image_id")
-    runs = {r["scanner"]: r for r in summary.get("runs") or [] if r.get("status") == "completed" and r.get("evidence_id")}
-    if not image_id or not runs:
-        raise SystemExit("No completed scanner runs in summary.json; run real_verify.py first.")
+    if not a.enrich_only:
+        with open(os.path.join(a.src, "summary.json")) as fh:
+            summary = json.load(fh)
+        image_id = (summary.get("image") or {}).get("image_id")
+        runs = {r["scanner"]: r for r in summary.get("runs") or []
+                if r.get("status") == "completed" and r.get("evidence_id")}
+        if not image_id or not runs:
+            raise SystemExit("No completed scanner runs in summary.json; run real_verify.py first.")
 
     password = os.environ.get("CLOUDSHIELD_PUSH_PASSWORD") or getpass.getpass(f"Password for {a.user}: ")
     s = requests.Session()
@@ -95,6 +117,8 @@ def main():
     if r.status_code != 200:
         raise SystemExit(f"Login failed: HTTP {r.status_code}")
     s.headers["Authorization"] = "Bearer " + r.json()["token"]
+    if a.enrich_only:
+        return enrich(s, api, a.timeout)
 
     failed = 0
     for kind in ORDER:

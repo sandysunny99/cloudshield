@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 import requests
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+# CISA's own GitHub copy of the same catalogue (cisagov/kev-data, CC0), tried when cisa.gov does not answer.
+KEV_MIRROR_URL = "https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json"
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_PATH = os.environ.get("KEV_CACHE_PATH", os.path.join(_HERE, "instance", "kev_cache.json"))
 FIXTURE_PATH = os.path.join(_HERE, "sample_data", "kev_snapshot_fixture.json")
@@ -84,18 +86,29 @@ def lookup_kev(cve_ids):
                     "vendor": entry.get("vendorProject"), "product": entry.get("product"),
                     "date_added": entry.get("dateAdded"),
                     "known_ransomware": entry.get("knownRansomwareCampaignUse"),
+                    "required_action": entry.get("requiredAction"), "due_date": entry.get("dueDate"),
+                    "name": entry.get("vulnerabilityName"),
                 }
     return {"matches": matches, "checked": len(cve_ids), "feed": status}
 
 
 def refresh_kev_snapshot(timeout=20):
     """Download the official KEV feed into the local cache (operator action)."""
-    resp = requests.get(KEV_URL, timeout=timeout)
-    resp.raise_for_status()
-    raw = resp.json()
-    if not isinstance(raw.get("vulnerabilities"), list):
-        raise ValueError("Unexpected KEV schema")
-    raw["_cloudshield"] = {"source": KEV_URL, "fixture": False,
+    raw, used, last_exc = None, None, None
+    for url in (KEV_URL, KEV_MIRROR_URL):
+        try:
+            resp = requests.get(url, timeout=timeout)
+            resp.raise_for_status()
+            raw = resp.json()
+            if not isinstance(raw.get("vulnerabilities"), list):
+                raise ValueError("Unexpected KEV schema")
+            used = url
+            break
+        except (requests.RequestException, ValueError) as exc:
+            raw, last_exc = None, exc
+    if raw is None:
+        raise last_exc
+    raw["_cloudshield"] = {"source": used, "fixture": False,
                            "retrieved_at": datetime.now(timezone.utc).isoformat()}
     os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
     tmp = CACHE_PATH + ".tmp"

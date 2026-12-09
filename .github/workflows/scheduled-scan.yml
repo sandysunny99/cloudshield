@@ -78,6 +78,10 @@ jobs:
             fi
             echo "::endgroup::"
           done
+          if [ -n "$API_URL" ] && [ -n "$CLOUDSHIELD_PUSH_PASSWORD" ]; then
+            # Public CVE records (CVE List V5, CISA ADP) and EPSS for the CVEs found. Only CVE ids are sent out.
+            python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --enrich-only || status=1
+          fi
           exit $status
       - name: Keep the results
         if: always()

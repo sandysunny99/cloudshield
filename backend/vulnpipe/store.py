@@ -38,7 +38,8 @@ _LOCK_FH = None
 _ENGINE = None
 _ENGINE_URL = None
 _TLS = threading.local()   # .conn: the open transaction inside batch() (SQL backend)
-_COLLECTIONS = ("assets", "images", "evidence", "scan_runs", "findings", "cases", "vex", "advisories")
+_COLLECTIONS = ("assets", "images", "evidence", "scan_runs", "findings", "cases", "vex", "advisories",
+                "cve_records", "epss", "intel_sources")
 
 
 def now():

@@ -133,10 +133,27 @@ def atlas():
         p["findings"] += 1
         p["cves"].add(f["vuln_id"])
     kev = intel.lookup_kev(list(vulns)) if vulns else {"matches": {}, "feed": intel.kev_status()}
+    from vulnpipe import cve_intel
+    recs, eps = cve_intel.stored_maps()
     out = []
     for v in vulns.values():
         v.update(images=sorted(v["images"]), packages=sorted(v["packages"]), kev=v["id"].upper() in kev["matches"],
                  count=len(v["findings"]))
+        # Stored public intelligence only (CVE List V5, CISA ADP, EPSS); nothing is fetched here.
+        rec, ep = recs.get(v["id"].upper()), eps.get(v["id"].upper())
+        rec_ok = bool(rec and rec.get("status") == "ok")
+        ssvc = (rec or {}).get("ssvc") or {}
+        pct = ep.get("percentile") if ep and ep.get("scored") else None
+        v["intel"] = {
+            "record": (rec or {}).get("status") or "pending",
+            "published": (rec or {}).get("published") if rec_ok else None,
+            "cwes": sorted({c["id"] for c in (rec or {}).get("cwes") or []}),
+            "epss_percentile": pct, "ssvc_exploitation": ssvc.get("exploitation"),
+            "kev_adp": bool((rec or {}).get("kev_adp")),
+            "tier": cve_intel.priority(rec, ep, kev["matches"].get(v["id"].upper()), v["severity"],
+                                       {"findings": v["count"], "images": len(v["images"])})["tier"]
+            if v["id"].upper().startswith("CVE-") else None,
+        }
         out.append(v)
     out.sort(key=lambda v: (-(v["year"] or 0), -SEV_RANK[v["severity"]], v["id"]))
     plist = sorted(({**p, "cves": sorted(p["cves"])} for p in pkgs.values()), key=lambda p: (-p["findings"], p["name"]))
@@ -314,7 +331,10 @@ def investigations():
         n = max(1, min(int(body.get("max_findings", 10)), 50))
     except (TypeError, ValueError):
         n = 10
-    case = Investigation(image_id, actor=g.identity["sub"], max_findings=n).run()
+    vuln_id = str(body.get("vuln_id") or "").strip().upper() or None
+    if vuln_id and not __import__("re").match(r"^CVE-\d{4}-\d{4,7}$", vuln_id):
+        return _err("vuln_id must be a CVE id")
+    case = Investigation(image_id, actor=g.identity["sub"], max_findings=n, vuln_id=vuln_id).run()
     return jsonify({"status": "success", "data": case}), 201
 
 
@@ -406,3 +426,158 @@ def fix_check():
         f["lifecycle"] = "fixed_in_newer_image"
         store.put("findings", f["finding_id"], f)
     return jsonify({"status": "success", "data": res})
+
+
+# ── CVE observatory: public intelligence for the CVEs found in your images ──
+
+_intel_refresh = {"at": 0.0}
+INTEL_REFRESH_EVERY = 300
+
+
+def _fixed(f):
+    return next((o.get("fixed_version") for o in (f.get("observations") or {}).values() if o.get("fixed_version")), None)
+
+
+def _exposure(rows):
+    return {"findings": len(rows), "images": len({f["image_id"] for f in rows}),
+            "packages": sorted({(f.get("component") or {}).get("name") or "?" for f in rows}),
+            "with_fix": sum(1 for f in rows if _fixed(f))}
+
+
+def _scanner_sev(rows):
+    return _worst([s for f in rows for s in ((f.get("severity_by_source") or {}).values() or [f.get("severity")])])
+
+
+def _cve_row(cid, rows, rec, ep, kev):
+    from vulnpipe import cve_intel
+    exp = _exposure(rows)
+    sev = _scanner_sev(rows)
+    rec_ok = bool(rec and rec.get("status") == "ok")
+    pub = (rec or {}).get("published") if rec_ok else None
+    cvss = (rec or {}).get("cvss") or []
+    top = max(cvss, key=lambda m: m["score"]) if cvss else None
+    return {
+        "id": cid, "record_status": (rec or {}).get("status") or "pending", "state": (rec or {}).get("state"),
+        "published": pub, "year": int(pub[:4]) if pub else None, "month": int(pub[5:7]) if pub else None,
+        "title": ((rec or {}).get("title") or (rec or {}).get("description") or "")[:160],
+        "cwes": sorted({c["id"] for c in (rec or {}).get("cwes") or []}),
+        "cwe_names": {c["id"]: c.get("name") for c in (rec or {}).get("cwes") or []},
+        "cvss": cvss, "top_cvss": top, "scanner_severity": sev,
+        "epss": ({k: ep.get(k) for k in ("epss", "percentile", "date")} if ep and ep.get("scored")
+                 else ({"scored": False} if ep else None)),
+        "kev": kev or None, "kev_adp": (rec or {}).get("kev_adp"), "ssvc": (rec or {}).get("ssvc"),
+        "exposure": exp, "fix": exp["with_fix"] > 0,
+        "priority": cve_intel.priority(rec, ep, kev, sev, exp),
+    }
+
+
+@bp.route("/api/intel/sources", methods=["GET", "OPTIONS"])
+@require_role("analyst")
+def intel_sources():
+    from vulnpipe import cve_intel
+    return jsonify({"status": "success", "data": {"sources": cve_intel.sources(),
+                                                  "tiers": cve_intel.TIER_RULES}})
+
+
+@bp.route("/api/intel/cves", methods=["GET", "OPTIONS"])
+@require_role("analyst")
+def intel_cves():
+    """Every CVE open in your images, with the public intelligence stored for it.
+
+    Nothing is fetched here. "scope" says this is the detected set, not the global catalogue.
+    """
+    from agents import intel
+    from vulnpipe import cve_intel
+    det = cve_intel.detected()
+    recs, eps = cve_intel.stored_maps()
+    kev = intel.lookup_kev(list(det)) if det else {"matches": {}, "feed": intel.kev_status()}
+    rows = [_cve_row(c, det[c], recs.get(c), eps.get(c), kev["matches"].get(c)) for c in det]
+    order = {t: i for i, t in enumerate(cve_intel.TIER_ORDER)}
+    rows.sort(key=lambda r: (order[r["priority"]["tier"]], -((r["epss"] or {}).get("percentile") or 0),
+                             -((r["top_cvss"] or {}).get("score") or 0), r["id"]))
+    tiers = {t: sum(1 for r in rows if r["priority"]["tier"] == t) for t in cve_intel.TIER_ORDER}
+    cwe_count = {}
+    for r in rows:
+        for c in r["cwes"]:
+            cwe_count[c] = cwe_count.get(c, 0) + 1
+    return jsonify({"status": "success", "data": {
+        "scope": "detected_only",
+        "scope_note": "CVEs open in your scanned images. The global CVE catalogue is not ingested.",
+        "cves": rows, "kev": kev["feed"],
+        "totals": {"detected": len(rows), "with_record": sum(1 for r in rows if r["record_status"] == "ok"),
+                   "not_found": sum(1 for r in rows if r["record_status"] == "not_found"),
+                   "pending": sum(1 for r in rows if r["record_status"] == "pending"),
+                   "with_epss": sum(1 for r in rows if (r["epss"] or {}).get("percentile") is not None),
+                   "kev": sum(1 for r in rows if r["kev"] or r["kev_adp"]),
+                   "ssvc_active": sum(1 for r in rows if (r["ssvc"] or {}).get("exploitation") == "active"),
+                   "epss_top5": sum(1 for r in rows if ((r["epss"] or {}).get("percentile") or 0) >= 0.95),
+                   "by_tier": tiers,
+                   "top_cwes": sorted(cwe_count.items(), key=lambda kv: (-kv[1], kv[0]))[:12]},
+        "last_refresh": store.get("intel_sources", "last_refresh"),
+    }})
+
+
+@bp.route("/api/intel/cves/refresh", methods=["POST", "OPTIONS"])
+@require_role("analyst")
+def intel_refresh():
+    """Fetch CVE records and EPSS for detected CVEs. Sends only public CVE ids out."""
+    from vulnpipe import cve_intel
+    if time.time() - _intel_refresh["at"] < INTEL_REFRESH_EVERY:
+        wait = int(INTEL_REFRESH_EVERY - (time.time() - _intel_refresh["at"]))
+        return _err(f"Refreshed recently. Try again in {wait} seconds.", 429)
+    _intel_refresh["at"] = time.time()
+    res = cve_intel.refresh()
+    if res.get("state") == "busy":
+        return _err("A refresh is already running.", 409)
+    res.update(finished_at=store.now(), requested_by=g.identity["sub"])
+    store.put("intel_sources", "last_refresh", {"id": "last_refresh", **res})
+    return jsonify({"status": "success", "data": res})
+
+
+@bp.route("/api/intel/cves/<cve_id>", methods=["GET", "OPTIONS"])
+@require_role("analyst")
+def intel_cve(cve_id):
+    """CVE workspace: the stored record, exploitation signals and where it is open in your images."""
+    from agents import intel
+    from vulnpipe import cve_intel
+    cid = (cve_id or "").strip().upper()
+    if not cve_intel.CVE_RE.match(cid):
+        return _err("Not a CVE id", 400)
+    rows = cve_intel.detected().get(cid, [])
+    rec = store.get("cve_records", cid)
+    ep = store.get("epss", cid)
+    kev = intel.lookup_kev([cid])
+    row = _cve_row(cid, rows, rec, ep, kev["matches"].get(cid))
+    imgs = {i["image_id"]: i for i in store.all_items("images")}
+    findings = []
+    for f in rows:
+        comp = f.get("component") or {}
+        a = f.get("assessment") or {}
+        findings.append({"finding_id": f["finding_id"], "image_id": f["image_id"],
+                         "image": _image_label(imgs[f["image_id"]]) if f["image_id"] in imgs else f["image_id"][:19],
+                         "package": comp.get("name"), "version": comp.get("version"), "type": comp.get("type"),
+                         "purl": comp.get("purl"), "fixed_version": _fixed(f),
+                         "severity_by_source": f.get("severity_by_source") or {}, "scanners": f.get("scanners") or [],
+                         "vex": a.get("candidate_status"), "review_state": a.get("review_state"),
+                         "case_id": a.get("case_id")})
+    case_ids = sorted({x["case_id"] for x in findings if x["case_id"]})
+    cases = [c for c in (store.get("cases", i) for i in case_ids) if c]
+    actions = []
+    for x in findings:
+        if x["fixed_version"]:
+            actions.append(f"Upgrade {x['package']} {x['version']} to {x['fixed_version']} or later in {x['image']}.")
+    if findings and not any(x["fixed_version"] for x in findings):
+        actions.append("No scanner reports a fixed version yet. Track the advisory references and apply vendor mitigations.")
+    k = kev["matches"].get(cid)
+    if k and k.get("required_action"):
+        actions.append(f"CISA KEV required action: {k['required_action']}")
+    return jsonify({"status": "success", "data": {
+        **row, "record": rec, "epss_record": ep, "kev_entry": k, "kev_feed": kev["feed"],
+        "findings": findings,
+        "cases": [{"case_id": c["case_id"], "image_id": c.get("image_id"), "created_at": c.get("created_at"),
+                   "vuln_id": c.get("vuln_id"), "findings_assessed": c.get("findings_assessed"),
+                   "vex_candidates": c.get("vex_candidates")} for c in cases],
+        "conflicts": cve_intel.score_conflicts(rec, rows),
+        "actions": list(dict.fromkeys(actions))[:12],
+        "in_your_images": bool(findings),
+    }})

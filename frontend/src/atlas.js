@@ -18,7 +18,30 @@ const MODES = {
     severity: { label: 'Severity', key: v => v.severity, sort: (a, b) => SEV_ORDER.indexOf(a) - SEV_ORDER.indexOf(b) },
     ecosystem: { label: 'Ecosystem', key: v => (v.findings[0] && v.findings[0].type) || 'unknown', sort: (a, b) => a.localeCompare(b) },
     image: { label: 'Image', key: v => v.images[0], sort: (a, b) => a.localeCompare(b) },
+    published: { label: 'Published', key: v => pubKey(v), sort: (a, b) => lastSort(a, b) || b.localeCompare(a) },
+    cwe: { label: 'CWE', key: v => cweKey(v), sort: (a, b) => lastSort(a, b) || a.localeCompare(b, undefined, { numeric: true }) },
+    exploitation: { label: 'Exploitation', key: v => exploitKey(v), sort: (a, b) => EXPLOIT_ORDER.indexOf(a) - EXPLOIT_ORDER.indexOf(b) },
+    priority: { label: 'Priority', key: v => TIER_LABEL[(v.intel || {}).tier] || 'Not a CVE', sort: (a, b) => TIER_ORDER.indexOf(a) - TIER_ORDER.indexOf(b) },
 };
+/* Groups built from stored public intelligence (CVE List V5, CISA ADP, EPSS). A CVE whose record has not
+   been fetched yet sits in its own group instead of being guessed into one. */
+const NOT_FETCHED = 'Not fetched';
+const LAST = [NOT_FETCHED, 'No CWE', 'Not a CVE', 'No date'];
+const lastSort = (a, b) => (LAST.includes(a) || LAST.includes(b) ? LAST.indexOf(a) - LAST.indexOf(b) : 0);
+const pubKey = v => { const i = v.intel || {}; return i.record !== 'ok' ? NOT_FETCHED : (i.published ? i.published.slice(0, 4) : 'No date'); };
+const cweKey = v => { const i = v.intel || {}; return i.record !== 'ok' ? NOT_FETCHED : (i.cwes[0] || 'No CWE'); };
+const EXPLOIT_ORDER = ['Known exploited', 'SSVC active', 'SSVC PoC', 'EPSS top 5%', 'No signal', NOT_FETCHED];
+function exploitKey(v) {
+    const i = v.intel || {};
+    if (v.kev || i.kev_adp) return EXPLOIT_ORDER[0];
+    if (i.ssvc_exploitation === 'active') return EXPLOIT_ORDER[1];
+    if (i.ssvc_exploitation === 'poc') return EXPLOIT_ORDER[2];
+    if (i.epss_percentile != null && i.epss_percentile >= 0.95) return EXPLOIT_ORDER[3];
+    if (i.record !== 'ok' && i.epss_percentile == null) return NOT_FETCHED;
+    return EXPLOIT_ORDER[4];
+}
+export const TIER_LABEL = { act_now: 'Act now', high: 'High', medium: 'Medium', low: 'Low', insufficient_evidence: 'Insufficient evidence' };
+const TIER_ORDER = [...Object.values(TIER_LABEL), 'Not a CVE'];
 const R0 = 210, R1 = 316, HUB_R = 132, VB = 1060, MAX_HUBS = 14;
 
 let st = { data: null, mode: 'year', group: null, sel: null, pkg: null, imgLabel: {} };
@@ -349,6 +372,9 @@ function vulnPanel(v) {
             <div><dt>Findings</dt><dd>${v.count} in ${v.images.length} image${v.images.length === 1 ? '' : 's'}</dd></div>
             <div><dt>Severity by scanner</dt><dd>${Object.entries(srcs).map(([k, s]) => `${esc(k)}: ${esc(sevLabel(s))}`).join(' · ') || '—'}</dd></div>
             <div><dt>Fix</dt><dd>${v.fix ? 'Published for at least one package' : 'No fixed version published'}</dd></div>
+            ${v.intel && v.intel.tier ? `<div><dt>Priority</dt><dd>${esc(TIER_LABEL[v.intel.tier])}${v.intel.record === 'ok' ? '' : ' (CVE record not fetched yet)'}</dd></div>` : ''}
+            ${v.intel && v.intel.cwes.length ? `<div><dt>Weakness</dt><dd class="mono">${v.intel.cwes.map(esc).join(', ')}</dd></div>` : ''}
+            ${v.intel && v.intel.epss_percentile != null ? `<div><dt>EPSS percentile</dt><dd>${v.intel.epss_percentile.toFixed(2)}</dd></div>` : ''}
         </dl>
         <h3 class="small-head">Affected packages</h3>
         <ul class="insp-list">${v.findings.map(f => `<li><span><button class="link-btn" data-pkg="${esc(f.package)}">${esc(f.package)}</button> <span class="mono muted small">${esc(f.version || '')}</span></span>
@@ -357,7 +383,8 @@ function vulnPanel(v) {
         <ul class="insp-list">${v.images.map(i => `<li><a href="#/vulnerabilities/${encodeURIComponent(i)}">${esc(st.imgLabel[i] || shortId(i))}</a></li>`).join('')}</ul>
         <div class="insp-actions">
             ${cases.length ? `<a class="btn btn-sm btn-outline" href="#/agent/${encodeURIComponent(cases[0])}">Replay agent case</a>` : ''}
-            <button class="btn btn-sm btn-cream" data-investigate="${esc(v.images[0])}">Investigate image</button>
+            ${/^CVE-/i.test(v.id) ? `<a class="btn btn-sm btn-cream" href="#/observatory/${encodeURIComponent(v.id)}">Open CVE workspace</a>` : ''}
+            <button class="btn btn-sm btn-outline" data-investigate="${esc(v.images[0])}">Investigate image</button>
             ${v.url ? `<a class="btn btn-sm btn-outline" href="${esc(v.url)}" target="_blank" rel="noopener noreferrer">Advisory</a>` : ''}
         </div>`;
 }
