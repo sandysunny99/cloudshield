@@ -40,3 +40,6 @@ backend/instance/kev_cache.json
 verification/
 results/
 .tools/
+
+# Flask instance folder created when the app runs from the repo root
+/instance/
