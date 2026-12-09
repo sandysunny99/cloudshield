@@ -391,7 +391,7 @@ def create_app():
     from services.auth_service import verify_credentials, generate_token, decode_token, require_role
 
     @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
-    @limiter.limit("5 per minute")
+    @limiter.limit("5 per minute", methods=["POST"])  # CORS preflights must not use up sign-in attempts
     def api_auth_login():
         if request.method == "OPTIONS":
             return jsonify({}), 200

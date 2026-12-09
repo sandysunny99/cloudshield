@@ -370,6 +370,28 @@ class TestApi(Base):
         self.assertTrue(r["validation"]["valid"], r["validation"])
         self.assertIn("not reviewed", r["data"]["author"])
 
+    def test_imported_image_is_listed_without_docker(self):
+        # Render has no Docker: an image known only from imported reports must still be
+        # listed, or the dashboard has no way to open its findings or the agent.
+        h = self.headers("analyst")
+        self.assertEqual(self.client.get("/api/vuln/images", headers=h).get_json()["data"], [])
+        doc = trivy_report()
+        doc["Metadata"]["RepoTags"] = ["example/app:1.0"]
+        self.client.post("/api/vuln/import", headers=h, json={"kind": "trivy", "report": doc})
+        rows = self.client.get("/api/vuln/images", headers=h).get_json()["data"]
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["image_id"], r["label"], r["scanners"], r["provenance"]),
+                         (IMG, "example/app:1.0", ["trivy"], ["imported"]))
+        self.assertEqual((r["open_findings"], r["severity"]), (2, {"HIGH": 1, "CRITICAL": 1}))
+        self.assertIsNotNone(r["last_scan_at"])
+        self.assertEqual(self.client.get("/api/vuln/images").status_code, 401)
+
+    def test_image_label_falls_back_to_repo_digest_then_id(self):
+        from vulnpipe.api import _image_label
+        self.assertEqual(_image_label({"image_id": IMG, "repo_digests": ["python@sha256:" + "c" * 64]}), "python")
+        self.assertEqual(_image_label({"image_id": IMG, "repo_tags": ["<none>:<none>"]}), "a" * 12)
+
     def test_not_affected_review_needs_justification(self):
         h = self.headers("analyst")
         self.client.post("/api/vuln/import", headers=h, json={"kind": "trivy", "report": trivy_report()})
