@@ -74,6 +74,8 @@ def main():
     ap.add_argument("--from", dest="src", default="verification", help="folder written by real_verify.py")
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--slim", action="store_true", help="send only the Grype fields CloudShield reads")
+    ap.add_argument("--investigate", type=int, default=0, metavar="N",
+                    help="after a clean import, ask the API's agent to assess the top N findings (1-50)")
     a = ap.parse_args()
 
     api = a.api.rstrip("/")
@@ -124,6 +126,18 @@ def main():
                 if kind == "grype" and not a.slim and r.status_code == 403:
                     detail += " (try again with --slim)"
             print(f"{kind}: HTTP {r.status_code} {detail}")
+    if a.investigate and not failed:
+        n = max(1, min(a.investigate, 50))
+        r = post(s, f"{api}/api/vuln/investigations", max(a.timeout, 300), json={"image_id": image_id, "max_findings": n},
+                 headers={"Content-Type": "application/json"})
+        body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        case = body.get("data") or {}
+        if r.status_code == 201:
+            print(f"agent: case {case.get('case_id', '')} {case.get('stop_reason', '')}, "
+                  f"{case.get('findings_assessed', 0)} findings assessed, candidates {case.get('vex_candidates', {})}")
+        else:
+            failed += 1
+            print(f"agent: HTTP {r.status_code} {body.get('message', '')}")
     print(f"Done. In the dashboard, open Vulnerabilities > Findings for image {image_id[:19]}.")
     return 1 if failed else 0
 

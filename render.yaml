@@ -17,6 +17,8 @@ services:
         sync: false
       - key: VULNPIPE_DATABASE_URL
         sync: false
+      - key: GITHUB_DISPATCH_TOKEN   # fine-grained, this repo only, Actions: read and write
+        sync: false
       - key: AUTO_BLOCK_MODE
         value: dry_run
       - key: REMEDIATION_KILL_SWITCH
