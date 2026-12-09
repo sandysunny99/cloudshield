@@ -392,6 +392,24 @@ class TestApi(Base):
         self.assertEqual(_image_label({"image_id": IMG, "repo_digests": ["python@sha256:" + "c" * 64]}), "python")
         self.assertEqual(_image_label({"image_id": IMG, "repo_tags": ["<none>:<none>"]}), "a" * 12)
 
+    def test_atlas_folds_findings_into_unique_vulns(self):
+        h = self.headers("analyst")
+        self.assertEqual(self.client.get("/api/vuln/atlas").status_code, 401)
+        self.client.post("/api/vuln/import", headers=h, json={"kind": "trivy", "report": trivy_report()})
+        self.client.post("/api/vuln/import", headers=h, json={"kind": "trivy", "report": trivy_report(image=IMG2)})
+        d = self.client.get("/api/vuln/atlas", headers=h).get_json()["data"]
+        t = d["totals"]
+        # 2 images x 2 CVEs = 4 findings, but only 2 unique vulnerabilities
+        self.assertEqual((t["findings"], t["unique_vulns"], t["images"]), (4, 2, 2))
+        v = {x["id"]: x for x in d["vulns"]}
+        self.assertEqual((v[CVE_OS]["severity"], v[CVE_OS]["year"], v[CVE_OS]["count"]), ("CRITICAL", 2099, 2))
+        self.assertTrue(v[CVE_PY]["fix"])
+        self.assertFalse(v[CVE_OS]["fix"])
+        self.assertEqual(v[CVE_PY]["images"], sorted([IMG, IMG2]))
+        self.assertFalse(v[CVE_PY]["kev"])
+        one = self.client.get(f"/api/vuln/atlas?image_id={IMG}", headers=h).get_json()["data"]["totals"]
+        self.assertEqual((one["findings"], one["unique_vulns"]), (2, 2))
+
     def test_remote_scan_validates_image_refs(self):
         from vulnpipe import remote_scan
         self.assertEqual(remote_scan.parse_images("nginx:1.25, python:3.11-slim"), ["nginx:1.25", "python:3.11-slim"])
