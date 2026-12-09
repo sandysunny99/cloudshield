@@ -246,6 +246,23 @@ label.check { flex-direction: row; align-items: center; gap: var(--s2); min-heig
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--unknown); margin-right: var(--s2); vertical-align: middle; flex: none; }
 .dot-on { background: var(--low); }
 .dot-busy { background: var(--medium); animation: pulse 1.2s ease-in-out infinite; }
+.dot-bad { background: var(--critical); }
+.text-bad { color: var(--critical); margin: var(--s2) 0 0; }
+.text-good { color: var(--low); margin: var(--s2) 0 0; }
+.scan-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(240px, 2fr); gap: var(--s6); }
+.scan-form label { display: block; font-size: var(--fs-sm); color: var(--text-2); }
+.scan-form .toolbar { margin: var(--s2) 0 var(--s3); }
+.scan-form input { min-width: 0; flex: 1 1 220px; }
+.chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-bottom: var(--s3); }
+.chip { font: 400 var(--fs-xs)/1 var(--mono); height: 28px; padding: 0 var(--s3); border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--text); cursor: pointer; transition: border-color var(--t) var(--ease), background var(--t) var(--ease); }
+.chip:hover:not(:disabled) { border-color: var(--accent); }
+.chip:active:not(:disabled) { transform: scale(.97); }
+.chip:disabled { opacity: .5; cursor: not-allowed; }
+.small-head { font-size: var(--fs-sm); font-weight: 600; margin-bottom: var(--s3); }
+.run-list { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.run-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 0 var(--s2); }
+.subpanel { min-width: 0; }
+#scan-panel .notice { margin-top: var(--s4); }
 .integrations, .plain-list { list-style: none; padding: 0; margin: 0 0 var(--s3); display: flex; flex-direction: column; gap: var(--s2); }
 .integrations li { display: flex; align-items: center; flex-wrap: wrap; gap: 0 var(--s2); }
 
@@ -404,6 +421,7 @@ label.check { flex-direction: row; align-items: center; gap: var(--s2); min-heig
     .grid-2, .grid-main, .inv-grid { grid-template-columns: minmax(0, 1fr); }
     .how { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+@media (max-width: 960px) { .scan-grid { grid-template-columns: minmax(0, 1fr); gap: var(--s4); } }
 @media (max-width: 600px) {
     .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .panel { padding: var(--s4); }

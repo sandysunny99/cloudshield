@@ -26,27 +26,33 @@ export async function renderVulnPage(params = []) {
     view.image = null;
     root.innerHTML = skeleton(6);
     try {
-        const [st, imgs, assets] = await Promise.all([api('/api/vuln/status'), getImages(true), api('/api/vuln/assets')]);
+        const [st, imgs, assets, remote] = await Promise.all([api('/api/vuln/status'), getImages(true), api('/api/vuln/assets'),
+            api('/api/vuln/remote-scans').catch(() => null)]);
+        const docker = assets.docker || st.data.docker;
+        const hostScan = docker && docker.state === 'connected';
         root.innerHTML = `
             <div class="page-head">
-                <div><p class="lead">Images with stored scanner evidence. Each finding links to the raw report it came from.</p></div>
+                <div><p class="lead">Scan a container image, then open it to see every finding and run the agent. Each finding links to the raw scanner report it came from.</p></div>
             </div>
+            ${scanBlock(remote && remote.data)}
             <section class="panel">
                 <div class="panel-head"><h2>Scanned images</h2><span class="muted small">${imgs.length} with evidence</span></div>
                 ${imagesTable(imgs)}
             </section>
+            <div id="vuln-jobs"></div>
+            ${hostScan ? '' : '<details class="panel disclosure"><summary>API host: Docker and scanners</summary>'}
             <div class="grid-2">
-                <section class="panel">
-                    <div class="panel-head"><h2>Discovered containers</h2>
+                <section class="${hostScan ? 'panel' : 'subpanel'}">
+                    <div class="panel-head"><h2>Containers on the API host</h2>
                         <button class="btn btn-sm btn-outline" id="vuln-refresh">Refresh discovery</button></div>
-                    ${assetsBlock(assets.data, assets.docker || st.data.docker)}
+                    ${assetsBlock(assets.data, docker)}
                 </section>
-                <section class="panel">
+                <section class="${hostScan ? 'panel' : 'subpanel'}">
                     <div class="panel-head"><h2>Scanners on the API host</h2></div>
                     ${toolsBlock(st.data)}
                 </section>
             </div>
-            <div id="vuln-jobs"></div>
+            ${hostScan ? '' : '</details>'}
             ${importBlock()}`;
         bindList(root);
     } catch (e) {
@@ -57,7 +63,7 @@ export async function renderVulnPage(params = []) {
 export function imagesTable(imgs, limit) {
     if (!imgs.length) {
         return emptyState('No scanned images yet',
-            'Push results from your scan box (<code>push_to_render.py --slim</code>), let the scheduled GitHub scan push them, or import a report below.');
+            'Scan an image above, push results from your scan box (<code>push_to_render.py --slim</code>), or import a report below.');
     }
     const rows = (limit ? imgs.slice(0, limit) : imgs).map(i => `
         <tr class="row-link" data-href="#/vulnerabilities/${encodeURIComponent(i.image_id)}" tabindex="0">
@@ -67,10 +73,78 @@ export function imagesTable(imgs, limit) {
             <td class="small">${esc(i.scanners.join(', ') || '—')}${i.has_sbom ? '' : ' <span class="muted">· no SBOM</span>'}</td>
             <td class="small">${i.assessed ? `${i.assessed} assessed` : '<span class="muted">not yet</span>'}</td>
             <td class="small" title="${fullTime(i.last_scan_at)}">${timeAgo(i.last_scan_at)}<div class="muted">${esc(i.provenance.join(', '))}</div></td>
+            <td class="actions"><a class="btn btn-sm btn-outline" href="#/vulnerabilities/${encodeURIComponent(i.image_id)}">View findings</a></td>
         </tr>`).join('');
     return `<div class="table-wrap"><table class="data-table"><thead><tr>
-        <th>Image</th><th class="num">Open</th><th>Severity</th><th>Scanners</th><th>Agent</th><th>Last scan</th>
+        <th>Image</th><th class="num">Open</th><th>Severity</th><th>Scanners</th><th>Agent</th><th>Last scan</th><th><span class="sr-only">Open</span></th>
         </tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+/* Public images that are old enough to carry real, published CVEs. Scanning them
+   gives real findings to test with; nothing here is generated. */
+const TEST_IMAGES = ['nginx:1.21', 'node:16-bullseye-slim', 'debian:10', 'alpine:3.14'];
+const RUN_TEXT = { queued: 'Queued', in_progress: 'Running', completed: 'Finished', waiting: 'Waiting', requested: 'Queued', pending: 'Queued' };
+
+function runsList(runs) {
+    if (!runs) return '<p class="muted small">Could not read the scan runs from GitHub just now.</p>';
+    if (!runs.length) return '<p class="muted small">No scan runs yet.</p>';
+    return `<ul class="run-list">${runs.slice(0, 5).map(r => {
+        const done = r.status === 'completed';
+        const cls = done ? (r.conclusion === 'success' ? 'dot-on' : 'dot-bad') : 'dot-busy';
+        const label = done ? (r.conclusion === 'success' ? 'Finished' : `Finished: ${esc(r.conclusion || 'unknown')}`) : (RUN_TEXT[r.status] || esc(r.status));
+        return `<li><span class="dot ${cls}"></span><a href="${esc(r.url)}" target="_blank" rel="noopener">Run #${esc(r.number)}</a>
+            <span class="small">${label}</span><span class="muted small">${r.event === 'schedule' ? 'scheduled' : 'on request'} · ${timeAgo(r.created_at)}</span></li>`;
+    }).join('')}</ul>`;
+}
+
+function scanBlock(rs) {
+    const configured = rs && rs.configured;
+    const runsUrl = rs ? rs.runs_url : '';
+    return `<section class="panel" id="scan-panel">
+        <div class="panel-head"><h2>Scan a container image</h2>${runsUrl ? `<a class="small" href="${esc(runsUrl)}" target="_blank" rel="noopener">All runs on GitHub</a>` : ''}</div>
+        <div class="scan-grid">
+            <form id="scan-form" class="scan-form" novalidate>
+                <label for="scan-images">Public image, or up to 3 separated by commas</label>
+                <div class="toolbar">
+                    <input id="scan-images" class="grow" autocomplete="off" spellcheck="false" placeholder="nginx:1.21" ${configured ? '' : 'disabled'}>
+                    <button class="btn btn-primary" id="scan-go" ${configured ? '' : 'disabled'}>Scan</button>
+                </div>
+                <div class="chips" aria-label="Real public images to test with">
+                    <span class="muted small">Try a real image:</span>
+                    ${TEST_IMAGES.map(i => `<button type="button" class="chip" data-img="${esc(i)}" ${configured ? '' : 'disabled'}>${esc(i)}</button>`).join('')}
+                </div>
+                <p class="muted small">Trivy, Syft and Grype scan the image on a GitHub Actions runner, then the reports come back here, usually in 3 to 5 minutes per image.
+                    Only public images work, and the image name shows in the repository's public Actions log.</p>
+                <div id="scan-msg" role="status"></div>
+            </form>
+            <div>
+                <h3 class="small-head">Recent scan runs</h3>
+                <div id="scan-runs">${configured || rs ? runsList(rs && rs.runs) : ''}</div>
+            </div>
+        </div>
+        ${rs && !configured ? `<div class="notice notice-warn"><strong>Scanning from here is not set up yet.</strong>
+            Add <code>GITHUB_DISPATCH_TOKEN</code> to the API's environment on Render: a fine-grained GitHub token for this repository with
+            <em>Actions: read and write</em>. Until then, scans still run every 6 hours on their own.</div>` : ''}
+        ${!rs ? '<p class="muted small">This API version cannot start scans yet.</p>' : ''}
+    </section>`;
+}
+
+let runsTimer = null;
+function watchRuns(until) {
+    clearTimeout(runsTimer);
+    const tick = async () => {
+        const box = document.getElementById('scan-runs');
+        if (!box) return;                        // left the page
+        try {
+            const r = await api('/api/vuln/remote-scans');
+            box.innerHTML = runsList(r.data.runs);
+            const busy = (r.data.runs || []).some(x => x.status !== 'completed');
+            if (busy || Date.now() < until) { runsTimer = setTimeout(tick, 15000); return; }
+            clearImagesCache();
+            renderVulnPage();                    // a finished run has pushed new reports
+        } catch (_) { runsTimer = setTimeout(tick, 30000); }
+    };
+    runsTimer = setTimeout(tick, 5000);
 }
 
 function toolsBlock(st) {
@@ -120,8 +194,32 @@ function notice(msg, cls = 'notice-error') {
 }
 
 function bindList(root) {
+    const form = root.querySelector('#scan-form');
+    if (form) {
+        const input = form.querySelector('#scan-images');
+        const msg = form.querySelector('#scan-msg');
+        form.querySelectorAll('[data-img]').forEach(c => c.onclick = () => { input.value = c.dataset.img; input.focus(); });
+        form.onsubmit = async (e) => {
+            e.preventDefault();
+            const images = input.value.split(',').map(x => x.trim()).filter(Boolean);
+            if (!images.length) { msg.innerHTML = '<p class="small text-bad">Type an image name, for example nginx:1.21.</p>'; return; }
+            const btn = form.querySelector('#scan-go');
+            btn.disabled = true; btn.textContent = 'Starting…';
+            try {
+                const r = await postJson('/api/vuln/remote-scans', { images });
+                msg.innerHTML = `<p class="small text-good">Scan started for ${r.data.images.map(i => `<code>${esc(i)}</code>`).join(', ')}. This page refreshes when the results arrive.</p>`;
+                input.value = '';
+                toast('Scan started on GitHub Actions', 'success');
+                watchRuns(Date.now() + 60000);
+            } catch (err) {
+                msg.innerHTML = `<p class="small text-bad">${esc(err.message)}</p>`;
+            } finally { btn.disabled = false; btn.textContent = 'Scan'; }
+        };
+        const busy = root.querySelector('#scan-runs .dot-busy');
+        if (busy) watchRuns(0);
+    }
     root.querySelectorAll('.row-link').forEach(r => {
-        r.onclick = () => { location.hash = r.dataset.href; };
+        r.onclick = (e) => { if (!e.target.closest('a,button')) location.hash = r.dataset.href; };
         r.onkeydown = (e) => { if (e.key === 'Enter') location.hash = r.dataset.href; };
     });
     root.querySelector('#vuln-refresh')?.addEventListener('click', async (e) => {

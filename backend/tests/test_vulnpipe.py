@@ -392,6 +392,35 @@ class TestApi(Base):
         self.assertEqual(_image_label({"image_id": IMG, "repo_digests": ["python@sha256:" + "c" * 64]}), "python")
         self.assertEqual(_image_label({"image_id": IMG, "repo_tags": ["<none>:<none>"]}), "a" * 12)
 
+    def test_remote_scan_validates_image_refs(self):
+        from vulnpipe import remote_scan
+        self.assertEqual(remote_scan.parse_images("nginx:1.25, python:3.11-slim"), ["nginx:1.25", "python:3.11-slim"])
+        self.assertEqual(remote_scan.parse_images(["ghcr.io/org/app@sha256:" + "a" * 64]), ["ghcr.io/org/app@sha256:" + "a" * 64])
+        for bad in ["nginx; rm -rf /", "$(id)", "a b", "NGINX:1", "", "x,y,z,w"]:
+            with self.assertRaises(ValueError, msg=bad):
+                remote_scan.parse_images(bad)
+
+    def test_remote_scan_not_configured_without_token(self):
+        h = self.headers("analyst")
+        with mock.patch.dict(os.environ, {"GITHUB_DISPATCH_TOKEN": ""}):
+            r = self.client.post("/api/vuln/remote-scans", headers=h, json={"images": "nginx:1.25"})
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.get_json()["state"], "not_configured")
+        self.assertEqual(self.client.post("/api/vuln/remote-scans", json={"images": "nginx:1.25"}).status_code, 401)
+
+    def test_remote_scan_dispatches_workflow(self):
+        from vulnpipe import api as vapi, remote_scan
+        vapi._remote_log.clear()
+        ok = mock.Mock(status_code=204)
+        with mock.patch.dict(os.environ, {"GITHUB_DISPATCH_TOKEN": "t", "GITHUB_SCAN_REPO": "o/r"}), \
+                mock.patch.object(remote_scan.requests, "post", return_value=ok) as post:
+            r = self.client.post("/api/vuln/remote-scans", headers=self.headers("analyst"), json={"images": "nginx:1.25"})
+        self.assertEqual(r.status_code, 202, r.get_json())
+        url = post.call_args.args[0]
+        self.assertEqual(url, "https://api.github.com/repos/o/r/actions/workflows/scheduled-scan.yml/dispatches")
+        self.assertEqual(post.call_args.kwargs["json"], {"ref": "main", "inputs": {"images": "nginx:1.25"}})
+        self.assertEqual(r.get_json()["data"]["images"], ["nginx:1.25"])
+
     def test_not_affected_review_needs_justification(self):
         h = self.headers("analyst")
         self.client.post("/api/vuln/import", headers=h, json={"kind": "trivy", "report": trivy_report()})

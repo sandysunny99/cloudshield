@@ -2,12 +2,13 @@
 
 import json
 import threading
+import time
 import uuid
 
 from flask import Blueprint, g, jsonify, request
 
 from services.auth_service import require_role
-from vulnpipe import docker_collector, scanners, store, trace, vex
+from vulnpipe import docker_collector, remote_scan, scanners, store, trace, vex
 from vulnpipe.graph import Investigation
 
 bp = Blueprint("vulnpipe", __name__)
@@ -156,6 +157,41 @@ def scans():
                     "status": "queued", "requested_by": g.identity["sub"], "queued_at": store.now()}
     threading.Thread(target=_scan_job, args=(job_id, a["image_id"], names), daemon=True).start()
     return jsonify({"status": "success", "data": JOBS[job_id]}), 202
+
+
+REMOTE_LIMIT = 6            # scan requests per user per hour
+_remote_log = {}
+
+
+def _remote_allowed(user):
+    now = time.time()
+    recent = [t for t in _remote_log.get(user, []) if now - t < 3600]
+    _remote_log[user] = recent
+    return len(recent) < REMOTE_LIMIT
+
+
+@bp.route("/api/vuln/remote-scans", methods=["GET", "POST", "OPTIONS"])
+@require_role("analyst")
+def remote_scans():
+    """Start, or list, scans of public images on GitHub Actions. Results arrive later via /api/vuln/import."""
+    if request.method == "GET":
+        return jsonify({"status": "success", "data": {**remote_scan.status(), "runs": remote_scan.recent_runs()}})
+    body = request.get_json(silent=True) or {}
+    try:
+        images = remote_scan.parse_images(body.get("images"))
+    except ValueError as e:
+        return _err(str(e), 400)
+    user = g.identity["sub"]
+    if not _remote_allowed(user):
+        return _err(f"At most {REMOTE_LIMIT} scan requests per hour. Try again later.", 429)
+    try:
+        out = remote_scan.dispatch(images)
+    except remote_scan.NotConfigured as e:
+        return _err(str(e), 503, state="not_configured")
+    except remote_scan.DispatchError as e:
+        return _err(str(e), e.status, state="dispatch_failed")
+    _remote_log[user].append(time.time())
+    return jsonify({"status": "success", "data": {**out, "requested_by": user, "requested_at": store.now()}}), 202
 
 
 @bp.route("/api/vuln/import", methods=["POST", "OPTIONS"])

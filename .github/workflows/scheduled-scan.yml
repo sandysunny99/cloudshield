@@ -72,7 +72,7 @@ jobs:
             docker rm -f "$name" >/dev/null
             { echo "### $image"; cat "$out/summary.md"; echo; } >> "$GITHUB_STEP_SUMMARY" || true
             if [ -n "$API_URL" ] && [ -n "$CLOUDSHIELD_PUSH_PASSWORD" ]; then
-              python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --from "$out" --slim || status=1
+              python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --from "$out" --slim --investigate 10 || status=1
             else
               echo "CLOUDSHIELD_API_URL or CLOUDSHIELD_PUSH_PASSWORD not set: results kept as an artifact only."
             fi
