@@ -76,6 +76,82 @@ def images():
     return jsonify({"status": "success", "data": rows})
 
 
+SEV_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "NEGLIGIBLE": 1, "UNKNOWN": 0}
+_ID_YEAR = __import__("re").compile(r"^(?:CVE|GHSA)-(\d{4})-", __import__("re").I)
+
+
+def _worst(sevs):
+    sevs = [s for s in sevs if s in SEV_RANK]
+    return max(sevs, key=SEV_RANK.get) if sevs else "UNKNOWN"
+
+
+@bp.route("/api/vuln/atlas", methods=["GET", "OPTIONS"])
+@require_role("analyst")
+def atlas():
+    """Open findings folded into unique vulnerabilities and packages, for the atlas view.
+
+    Counts come only from stored findings. "year" is the year in the identifier
+    (CVE-YYYY-n), which is when the id was assigned, not when it was published.
+    KEV marks use the stored catalogue only; nothing is downloaded here.
+    """
+    from agents import intel
+    image_id = scanners.norm_image_id(request.args.get("image_id")) if request.args.get("image_id") else None
+    rows = [f for f in store.all_findings()
+            if f.get("lifecycle") == "open" and (not image_id or f["image_id"] == image_id)]
+    imgs = {i["image_id"]: i for i in store.all_items("images")}
+    vulns, pkgs = {}, {}
+    for f in rows:
+        srcs = list((f.get("severity_by_source") or {}).values()) or [f.get("severity")]
+        sev = _worst(srcs)
+        comp = f.get("component") or {}
+        obs = list((f.get("observations") or {}).values())
+        fixed = next((o.get("fixed_version") for o in obs if o.get("fixed_version")), None)
+        title = next((o.get("title") for o in obs if o.get("title")), "")
+        url = next((o.get("primary_url") for o in obs if o.get("primary_url")), None)
+        a = f.get("assessment") or {}
+        v = vulns.setdefault(f["vuln_id"], {
+            "id": f["vuln_id"], "year": None, "severity": "UNKNOWN", "conflict": False, "title": "", "url": None,
+            "findings": [], "images": set(), "packages": set(), "fix": False, "vex": None})
+        m = _ID_YEAR.match(f["vuln_id"] or "")
+        v["year"] = int(m.group(1)) if m else None
+        if SEV_RANK[sev] > SEV_RANK[v["severity"]]:
+            v["severity"] = sev
+        v["conflict"] = v["conflict"] or f.get("severity") == "CONFLICT"
+        v["title"] = v["title"] or title
+        v["url"] = v["url"] or url
+        v["fix"] = v["fix"] or bool(fixed)
+        v["images"].add(f["image_id"])
+        v["packages"].add(comp.get("name") or "?")
+        if a.get("candidate_status"):
+            v["vex"] = a["candidate_status"] if v["vex"] in (None, a["candidate_status"]) else "mixed"
+        v["findings"].append({"finding_id": f["finding_id"], "image_id": f["image_id"],
+                              "package": comp.get("name"), "version": comp.get("version"), "type": comp.get("type"),
+                              "fixed_version": fixed, "severity_by_source": f.get("severity_by_source") or {},
+                              "vex": a.get("candidate_status"), "case_id": a.get("case_id")})
+        p = pkgs.setdefault(comp.get("name") or "?", {"name": comp.get("name") or "?", "type": comp.get("type"),
+                                                      "findings": 0, "cves": set()})
+        p["findings"] += 1
+        p["cves"].add(f["vuln_id"])
+    kev = intel.lookup_kev(list(vulns)) if vulns else {"matches": {}, "feed": intel.kev_status()}
+    out = []
+    for v in vulns.values():
+        v.update(images=sorted(v["images"]), packages=sorted(v["packages"]), kev=v["id"].upper() in kev["matches"],
+                 count=len(v["findings"]))
+        out.append(v)
+    out.sort(key=lambda v: (-(v["year"] or 0), -SEV_RANK[v["severity"]], v["id"]))
+    plist = sorted(({**p, "cves": sorted(p["cves"])} for p in pkgs.values()), key=lambda p: (-p["findings"], p["name"]))
+    return jsonify({"status": "success", "data": {
+        "vulns": out, "packages": plist,
+        "images": [{"image_id": i, "label": _image_label(imgs[i]) if i in imgs else i[:19]}
+                   for i in sorted({f["image_id"] for f in rows})],
+        "kev": kev["feed"],
+        "totals": {"unique_vulns": len(out), "findings": len(rows), "images": len({f["image_id"] for f in rows}),
+                   "packages": len(plist), "kev_listed": sum(1 for v in out if v["kev"]),
+                   "with_fix": sum(1 for v in out if v["fix"]), "assessed": sum(1 for v in out if v["vex"]),
+                   "by_severity": {s: sum(1 for v in out if v["severity"] == s) for s in SEV_RANK}},
+    }})
+
+
 @bp.route("/api/vuln/assets", methods=["GET", "OPTIONS"])
 @require_role("analyst")
 def assets():

@@ -1,16 +1,24 @@
 /* CloudShield app shell: routing, theme, API status. */
 
+import '@fontsource/ibm-plex-sans/latin-400.css';
+import '@fontsource/ibm-plex-sans/latin-500.css';
+import '@fontsource/ibm-plex-sans/latin-600.css';
+import '@fontsource/ibm-plex-mono/latin-400.css';
+import '@fontsource/ibm-plex-mono/latin-500.css';
+
 import { initSecureUI } from './secure.js';
 import { API_BASE, clearImagesCache } from './ui.js';
 import { renderOverview } from './overview.js';
 import { renderVulnPage } from './vuln.js';
 import { renderAgentPage, stopPlayer } from './agent.js';
 import { renderCloudPage } from './cloud.js';
+import { renderAtlas, stopAtlas } from './atlas.js';
 
 initSecureUI(API_BASE);
 
 const ROUTES = {
     overview: { title: 'Overview', render: renderOverview },
+    atlas: { title: 'Vulnerability atlas', render: renderAtlas },
     vulnerabilities: { title: 'Vulnerabilities', render: renderVulnPage },
     agent: { title: 'Agent investigations', render: renderAgentPage },
     cloud: { title: 'Cloud posture', render: renderCloudPage },
@@ -22,12 +30,13 @@ function route() {
     const [name, ...params] = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
     const key = ROUTES[name] ? name : 'overview';
     if (key !== 'agent') stopPlayer();
+    if (key !== 'atlas') stopAtlas();
     document.querySelectorAll('.page').forEach(p => { p.hidden = p.dataset.page !== key; });
     document.querySelectorAll('[data-route]').forEach(a => {
         if (a.dataset.route === key) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
     });
     document.getElementById('page-title').textContent = ROUTES[key].title;
-    document.title = `${ROUTES[key].title} · CloudShield`;
+    document.title = `${ROUTES[key].title} · Agentic CloudShield`;
     closeNav();
     const page = document.querySelector(`.page[data-page="${key}"]`);
     page.classList.remove('page-enter');
