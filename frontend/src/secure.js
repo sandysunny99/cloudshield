@@ -28,6 +28,7 @@ function signOut() {
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(USER_KEY);
     renderSessionChip();
+    window.dispatchEvent(new CustomEvent('cs:auth'));
 }
 
 function renderSessionChip() {
@@ -35,12 +36,12 @@ function renderSessionChip() {
     if (!chip) return;
     const u = currentUser();
     chip.innerHTML = u
-        ? `<span class="muted">Signed in as</span> ${esc(u.name)} <span class="role-tag">${esc(u.role)}</span> <button class="link-btn" id="cs-signout">Sign out</button>`
-        : `<button class="link-btn" id="cs-signin">Sign in</button>`;
+        ? `<span class="session-name" title="Signed in">${esc(u.name)}</span> <span class="role-tag">${esc(u.role)}</span> <button class="link-btn" id="cs-signout">Sign out</button>`
+        : `<button class="btn btn-sm btn-primary" id="cs-signin">Sign in</button>`;
     const out = document.getElementById('cs-signout');
     if (out) out.onclick = signOut;
     const inn = document.getElementById('cs-signin');
-    if (inn) inn.onclick = () => promptSignIn('Sign in to approve remediation or reveal agent keys.');
+    if (inn) inn.onclick = () => promptSignIn('Sign in as an analyst or admin to see scan results and run the agent.');
 }
 
 function promptSignIn(reason, onSuccess) {
@@ -75,16 +76,16 @@ function promptSignIn(reason, onSuccess) {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username: fd.get('username'), password: fd.get('password') }),
             });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.message || 'Sign-in failed');
+            const data = await res.json().catch(() => ({}));
+            if (res.status === 429) throw new Error('Too many sign-in attempts. Wait a minute, then try again.');
+            if (!res.ok) throw new Error(data.message || (res.status === 401 ? 'Wrong username or password.' : `Sign-in failed (server returned ${res.status}).`));
             sessionStorage.setItem(TOKEN_KEY, data.token);
             sessionStorage.setItem(USER_KEY, JSON.stringify(Object.assign({ username: fd.get('username') }, data.user)));
             form.reset();
             dlg.close();
             renderSessionChip();
             if (onSuccess) onSuccess();
-            if (!document.getElementById('remediation-panel')?.classList.contains('hidden')) loadRemediation();
-            if (!document.getElementById('investigations-panel')?.classList.contains('hidden')) loadInvestigations();
+            else window.dispatchEvent(new CustomEvent('cs:auth'));
         } catch (err) {
             dlg.querySelector('#cs-signin-error').textContent = err.message;
         }
@@ -175,7 +176,7 @@ function renderRemediation(inv, plans, meta = {}) {
             A plan needs approval from an admin other than its author, and real execution re-checks that the resource has not changed.</div>
         <h3 class="sub-title">Rehearsal copy of live inventory</h3>
         <p class="muted small">${meta.source === 'not_connected'
-            ? 'AWS not connected: no live collection yet. Run a live AWS scan (Cloud Security) to load resources.'
+            ? 'AWS not connected: no live collection yet. Run a live AWS collection on the Cloud posture page to load resources.'
             : `Collected read-only at ${esc(meta.collected_at || '')}`}</p>
         <table class="data-table"><thead><tr><th>Type</th><th>Resource</th><th>Current state</th><th></th></tr></thead>
             <tbody>${rows || '<tr><td colspan="4" class="muted">No resources collected.</td></tr>'}</tbody></table>
@@ -318,23 +319,15 @@ function renderInvestigation(c, integ) {
     body.querySelector('#inv-run').onclick = () => loadInvestigations(true);
 }
 
-function openInvestigations() {
-    document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
-    document.getElementById('investigations-panel')?.classList.remove('hidden');
-    loadInvestigations();
-}
+function openInvestigations() { location.hash = '#/cloud-investigation'; }
 
-function openRemediation() {
-    document.querySelectorAll('.section').forEach(s => s.classList.add('hidden'));
-    document.getElementById('remediation-panel')?.classList.remove('hidden');
-    loadRemediation();
-}
+function openRemediation() { location.hash = '#/remediation'; }
 
 let backendDownShown = false;
 function reportBackendDown(err) {
     // One clear notice instead of an error toast every 5 seconds.
-    const el = document.getElementById('sb-system-status');
-    if (el) el.textContent = 'Backend unreachable';
+    const el = document.getElementById('api-status');
+    if (el) { el.textContent = 'API unreachable'; el.dataset.state = 'down'; }
     if (backendDownShown) return;
     backendDownShown = true;
     const bar = document.createElement('div');
@@ -348,12 +341,9 @@ function reportBackendDown(err) {
 
 export function initSecureUI(apiBase) {
     API = apiBase;
-    window.CS = { authFetch, promptSignIn, signOut, currentUser, openRemediation, openInvestigations, reportBackendDown };
-    const start = () => {
-        renderSessionChip();
-        document.getElementById('btn-remediation-panel')?.addEventListener('click', openRemediation);
-        document.getElementById('btn-investigations-panel')?.addEventListener('click', openInvestigations);
-    };
+    window.CS = { authFetch, promptSignIn, signOut, currentUser, openRemediation, openInvestigations,
+        loadRemediation, loadInvestigations, reportBackendDown };
+    const start = () => renderSessionChip();
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
     else start();
 }

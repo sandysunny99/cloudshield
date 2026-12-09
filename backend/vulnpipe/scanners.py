@@ -287,6 +287,8 @@ def ingest(kind, raw_bytes, provenance, expected_image_id=None, run_id=None, col
         img = store.get("images", parsed["image_id"]) or {"image_id": parsed["image_id"]}
         if parsed.get("repo_digests"):
             img.setdefault("repo_digests", parsed["repo_digests"])
+        if parsed.get("repo_tags") and not img.get("repo_tags"):
+            img["repo_tags"] = parsed["repo_tags"]
         if kind == "syft":
             img["sbom_evidence_id"] = evidence["evidence_id"]
         store.put("images", parsed["image_id"], img)

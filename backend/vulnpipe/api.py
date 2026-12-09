@@ -34,6 +34,47 @@ def status():
     }})
 
 
+def _image_label(img):
+    for tag in img.get("repo_tags") or []:
+        if tag and tag != "<none>:<none>":
+            return tag
+    for d in img.get("repo_digests") or []:
+        if "@" in d:
+            return d.split("@", 1)[0]
+    return img["image_id"].replace("sha256:", "")[:12]
+
+
+@bp.route("/api/vuln/images", methods=["GET", "OPTIONS"])
+@require_role("analyst")
+def images():
+    """Every image with stored evidence, from live scans or imported reports, newest scan first."""
+    findings = store.all_findings()
+    runs = store.all_items("scan_runs")
+    rows = []
+    for img in store.all_items("images"):
+        iid = img["image_id"]
+        mine = [f for f in findings if f["image_id"] == iid]
+        open_ = [f for f in mine if f.get("lifecycle") == "open"]
+        sev = {}
+        for f in open_:
+            sev[f.get("severity") or "UNKNOWN"] = sev.get(f.get("severity") or "UNKNOWN", 0) + 1
+        img_runs = [r for r in runs if r.get("image_id") == iid]
+        done = [r for r in img_runs if r.get("status") == "completed"]
+        rows.append({
+            "image_id": iid, "label": _image_label(img),
+            "repo_tags": img.get("repo_tags") or [], "repo_digests": img.get("repo_digests") or [],
+            "findings": len(mine), "open_findings": len(open_), "severity": sev,
+            "assessed": sum(1 for f in mine if f.get("assessment")),
+            "scanners": sorted({r["scanner"] for r in done}),
+            "provenance": sorted({r.get("provenance") for r in done if r.get("provenance")}),
+            "has_sbom": bool(img.get("sbom_evidence_id")),
+            "last_scan_at": max((r.get("completed_at") or "" for r in done), default="") or None,
+            "scan_runs": len(img_runs),
+        })
+    rows.sort(key=lambda r: r["last_scan_at"] or "", reverse=True)
+    return jsonify({"status": "success", "data": rows})
+
+
 @bp.route("/api/vuln/assets", methods=["GET", "OPTIONS"])
 @require_role("analyst")
 def assets():
