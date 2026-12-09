@@ -67,8 +67,9 @@ def _llm_choose(options, summary):
 
 
 class Investigation:
-    def __init__(self, image_id, actor, max_findings=10, max_steps=80, max_calls=60):
+    def __init__(self, image_id, actor, max_findings=10, max_steps=80, max_calls=60, vuln_id=None):
         self.image_id = scanners.norm_image_id(image_id)
+        self.vuln_id = vuln_id.upper() if vuln_id else None
         self.case_id = "vcase-" + uuid.uuid4().hex[:10]
         self.actor = actor
         self.max_findings = max_findings
@@ -123,6 +124,8 @@ class Investigation:
     # ── nodes ──
     def n_load(self, state):
         rows = [f for f in store.all_findings() if f["image_id"] == self.image_id and f.get("lifecycle") == "open"]
+        if self.vuln_id:  # a case about one CVE: only findings that name it
+            rows = [f for f in rows if self.vuln_id in {x.upper() for x in [f["vuln_id"], *(f.get("aliases") or [])]}]
         rows.sort(key=lambda f: (SEV_ORDER.get(f.get("severity"), 9), f["vuln_id"]))
         picked = rows[: self.max_findings]
         self.findings = {f["finding_id"]: f for f in picked}
@@ -134,7 +137,7 @@ class Investigation:
         runs = [r for r in store.all_items("scan_runs") if r.get("image_id") == self.image_id
                 and r.get("status") == "completed"]
         self.scanners_run = sorted({r["scanner"] for r in runs})
-        self.trace.add("supervisor", "case_opened", actor_user=self.actor, image_id=self.image_id,
+        self.trace.add("supervisor", "case_opened", actor_user=self.actor, image_id=self.image_id, vuln_id=self.vuln_id,
                        findings_total=len(rows), findings_selected=len(picked), scanners_run=self.scanners_run)
         return {"queue": [f["finding_id"] for f in picked], "facts": {k: {} for k in self.findings},
                 "steps": 0, "max_steps": self.max_steps, "current": None}
@@ -272,6 +275,7 @@ class Investigation:
         counts = {s: sum(1 for a in assessed if a["candidate_status"] == s) for s in vex.STATUSES}
         case = {
             "case_id": self.case_id, "image_id": self.image_id, "actor": self.actor, "created_at": store.now(),
+            "vuln_id": self.vuln_id,
             "stop_reason": final.get("stop_reason"), "planner_used": sorted({d["planner"] for d in self.decisions}),
             "findings_selected": len(self.findings), "findings_assessed": len(assessed),
             "not_evaluated": len(self.findings) - len(assessed), "vex_candidates": counts,

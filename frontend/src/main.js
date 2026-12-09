@@ -13,12 +13,14 @@ import { renderVulnPage } from './vuln.js';
 import { renderAgentPage, stopPlayer } from './agent.js';
 import { renderCloudPage } from './cloud.js';
 import { renderAtlas, stopAtlas } from './atlas.js';
+import { renderObservatory } from './observatory.js';
 
 initSecureUI(API_BASE);
 
 const ROUTES = {
     overview: { title: 'Overview', render: renderOverview },
     atlas: { title: 'Vulnerability atlas', render: renderAtlas },
+    observatory: { title: 'CVE observatory', render: renderObservatory },
     vulnerabilities: { title: 'Vulnerabilities', render: renderVulnPage },
     agent: { title: 'Agent investigations', render: renderAgentPage },
     cloud: { title: 'Cloud posture', render: renderCloudPage },
