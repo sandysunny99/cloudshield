@@ -33,8 +33,7 @@ frontend/dist/
 !backend/dist/*.exe
 !backend/dist/*.py
 # CloudShield runtime evidence and caches (never commit)
-backend/instance/vulnpipe/
-backend/instance/kev_cache.json
+/backend/instance/
 
 # Real verification output and CI tool downloads
 verification/
