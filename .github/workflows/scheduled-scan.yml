@@ -2,8 +2,8 @@ name: Scheduled scan
 
 # Every 6 hours (and on demand): start each image in SCAN_IMAGES as a container
 # with no network and a read-only root, run the real checks (real_verify.py),
-# keep the evidence as an artifact, and, when the two secrets below are set,
-# send the reports to the CloudShield API with push_to_render.py.
+# keep the evidence as an artifact, and, when the API URL and password are set,
+# publish from the default branch only. Other branches keep artifacts for review.
 #
 # Repository settings:
 #   variable SCAN_IMAGES           comma-separated public images (default python:3.11-slim)
@@ -35,7 +35,6 @@ jobs:
     env:
       IMAGES: ${{ github.event.inputs.images || vars.SCAN_IMAGES || 'python:3.11-slim' }}
       API_URL: ${{ vars.CLOUDSHIELD_API_URL }}
-      CLOUDSHIELD_PUSH_PASSWORD: ${{ secrets.CLOUDSHIELD_PUSH_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,35 +53,21 @@ jobs:
           trivy image --download-db-only --quiet
           grype db update
       - name: Scan each image
+        run: python backend/scripts/scheduled_scan.py
+      - name: Publish verified reports when configured
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && env.API_URL != ''
+        env:
+          CLOUDSHIELD_PUSH_PASSWORD: ${{ secrets.CLOUDSHIELD_PUSH_PASSWORD }}
         run: |
-          set -u
-          status=0
-          i=0
-          IFS=',' read -ra list <<< "$IMAGES"
-          for image in "${list[@]}"; do
-            image="$(echo "$image" | xargs)"
-            [ -z "$image" ] && continue
-            i=$((i + 1))
-            name="cs-scan-$i"
-            out="results/$i"
-            echo "::group::$image"
-            docker pull "$image"
-            docker run -d --name "$name" --network none --read-only "$image" sleep 3000
-            python backend/scripts/real_verify.py --container "$name" --out "$out" || status=1
-            docker rm -f "$name" >/dev/null
-            { echo "### $image"; cat "$out/summary.md"; echo; } >> "$GITHUB_STEP_SUMMARY" || true
-            if [ -n "$API_URL" ] && [ -n "$CLOUDSHIELD_PUSH_PASSWORD" ]; then
-              python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --from "$out" --slim --investigate 10 || status=1
-            else
-              echo "CLOUDSHIELD_API_URL or CLOUDSHIELD_PUSH_PASSWORD not set: results kept as an artifact only."
-            fi
-            echo "::endgroup::"
-          done
-          if [ -n "$API_URL" ] && [ -n "$CLOUDSHIELD_PUSH_PASSWORD" ]; then
-            # Public CVE records (CVE List V5, CISA ADP) and EPSS for the CVEs found. Only CVE ids are sent out.
-            python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --enrich-only || status=1
+          set -eu
+          if [ -z "$CLOUDSHIELD_PUSH_PASSWORD" ]; then
+            echo "No publish password configured. Reports will remain in the artifact."
+            exit 0
           fi
-          exit $status
+          for out in results/[0-9]*/; do
+            python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --from "$out" --slim --investigate 10
+          done
+          python backend/scripts/push_to_render.py --api "$API_URL" --user analyst --enrich-only
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@v4
