@@ -24,13 +24,54 @@ NVIDIA_API_URL = os.environ.get("NVIDIA_API_URL", "https://integrate.api.nvidia.
 NVIDIA_MODEL   = os.environ.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")
 
 
+# Self-hosted Ollama (OpenAI-compatible /v1/chat/completions), for example on
+# an InstaBox VM. OLLAMA_BASE_URL is the server's base URL without a path.
+# OLLAMA_API_KEY is optional: Ollama itself ignores it, but a proxy in front
+# (such as a private InstaBox port token) can require it as a Bearer token.
+
+
+def _ollama():
+    base = os.environ.get("OLLAMA_BASE_URL", "").strip().rstrip("/")
+    if not base:
+        return None
+    return ("ollama", base + "/v1/chat/completions", os.environ.get("OLLAMA_API_KEY", "") or "ollama",
+            os.environ.get("OLLAMA_MODEL", "qwen2.5:3b"))
+
+
 def llm_provider():
-    """Return (name, url, key, model) for the configured LLM, or None."""
-    if OPENAI_API_KEY:
-        return ("openai", OPENAI_API_URL, OPENAI_API_KEY, OPENAI_MODEL)
-    if NVIDIA_API_KEY:
-        return ("nvidia", NVIDIA_API_URL, NVIDIA_API_KEY, NVIDIA_MODEL)
-    return None
+    """Return (name, url, key, model) for the configured LLM, or None.
+
+    CLOUDSHIELD_LLM_PROVIDER (openai | nvidia | ollama) picks one explicitly;
+    otherwise the first configured of OpenAI, NVIDIA, Ollama is used.
+    """
+    choices = {
+        "openai": ("openai", OPENAI_API_URL, OPENAI_API_KEY, OPENAI_MODEL) if OPENAI_API_KEY else None,
+        "nvidia": ("nvidia", NVIDIA_API_URL, NVIDIA_API_KEY, NVIDIA_MODEL) if NVIDIA_API_KEY else None,
+        "ollama": _ollama(),
+    }
+    want = os.environ.get("CLOUDSHIELD_LLM_PROVIDER", "").strip().lower()
+    if want:
+        return choices.get(want)
+    return choices["openai"] or choices["nvidia"] or choices["ollama"]
+
+
+def llm_timeout(name):
+    """Seconds to wait for one reply. A CPU-only Ollama box, or one waking from a pause, needs longer."""
+    if name == "ollama":
+        try:
+            return max(5, min(int(os.environ.get("OLLAMA_TIMEOUT", "45")), 110))
+        except ValueError:
+            return 45
+    return 20
+
+
+def llm_call_budget(name):
+    """Most planner calls one investigation makes, so a slow model cannot stall a request."""
+    default = 8 if name == "ollama" else 40
+    try:
+        return max(0, int(os.environ.get("CLOUDSHIELD_LLM_MAX_CALLS", default)))
+    except ValueError:
+        return default
 
 
 def _parse_json_reply(text: str) -> dict:

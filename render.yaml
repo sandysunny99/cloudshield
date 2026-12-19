@@ -33,6 +33,15 @@ services:
         sync: false
       - key: NVIDIA_API_KEY
         sync: false
+      # Self-hosted Ollama for the agent planner (docs/OLLAMA_INSTABOX.md)
+      - key: CLOUDSHIELD_LLM_PROVIDER
+        sync: false
+      - key: OLLAMA_BASE_URL
+        sync: false
+      - key: OLLAMA_MODEL
+        sync: false
+      - key: OLLAMA_API_KEY
+        sync: false
       - key: METADEFENDER_API_KEY
         sync: false
       - key: VIRUSTOTAL_API_KEY
