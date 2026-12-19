@@ -5,8 +5,10 @@ Vulnerability investigation as a LangGraph state machine.
 
 The supervisor works one finding at a time. It lists only the steps whose
 evidence is still missing, then picks one:
-  * planner "llm": the configured model (NVIDIA or OpenAI) chooses among those
-    options; a choice outside the list is refused and the rules decide instead;
+  * planner "llm": the configured model (OpenAI, NVIDIA or a self-hosted Ollama)
+    chooses among those options; a choice outside the list is refused and the
+    rules decide instead. Each case makes at most a set number of model calls,
+    and after one failed call the rest of the case uses the rules;
   * planner "rules": a fixed preference order.
 Specialists reach data only through the tool broker, and every call is first
 checked by the policy (deny by default). Agents can read and assess; they
@@ -58,7 +60,8 @@ def _llm_choose(options, summary):
               f"Options: {json.dumps(options)}\nCase: {json.dumps(summary)}")
     body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 120}
     try:
-        r = ai_service.requests.post(url, headers={"Authorization": f"Bearer {key}"}, json=body, timeout=20)
+        r = ai_service.requests.post(url, headers={"Authorization": f"Bearer {key}"}, json=body,
+                                     timeout=ai_service.llm_timeout(name))
         r.raise_for_status()
         reply = ai_service._parse_json_reply(r.json()["choices"][0]["message"]["content"])
         return str(reply.get("step")), str(reply.get("why", ""))[:200]
@@ -81,6 +84,11 @@ class Investigation:
         self.decisions = []
         self._last_calls = []
         self.findings = {}
+        from services import ai_service
+        prov = ai_service.llm_provider()
+        self.llm_budget = ai_service.llm_call_budget(prov[0] if prov else None)
+        self.llm_calls = 0
+        self.llm_down = None   # first model error in this case; later steps use the rules
         self.sbom = None
         self.scope = {}
         self._register_tools()
@@ -172,9 +180,20 @@ class Investigation:
         rule_choice = opts[0]
         planner, why = "rules", "first missing evidence in fixed order"
         f = self.findings[current]
-        choice, llm_why = _llm_choose(opts, {"vuln": f["vuln_id"], "component": f["component"]["name"],
-                                             "severity": f.get("severity"), "have": sorted(k for k in cf if k != "_id"),
-                                             "scanners": sorted(f.get("observations", {}))}) if len(opts) > 1 else (None, "")
+        if len(opts) < 2:
+            choice, llm_why = None, ""
+        elif self.llm_down:
+            choice, llm_why = None, f"model skipped after earlier failure: {self.llm_down}"
+        elif self.llm_calls >= self.llm_budget:
+            choice, llm_why = None, f"model call budget of {self.llm_budget} used"
+        else:
+            self.llm_calls += 1
+            choice, llm_why = _llm_choose(opts, {"vuln": f["vuln_id"], "component": f["component"]["name"],
+                                                 "severity": f.get("severity"),
+                                                 "have": sorted(k for k in cf if k != "_id"),
+                                                 "scanners": sorted(f.get("observations", {}))})
+            if choice is None and llm_why.startswith("llm error"):
+                self.llm_down = llm_why
         if choice in opts:
             planner, why = "llm", llm_why
         else:
@@ -277,6 +296,7 @@ class Investigation:
             "case_id": self.case_id, "image_id": self.image_id, "actor": self.actor, "created_at": store.now(),
             "vuln_id": self.vuln_id,
             "stop_reason": final.get("stop_reason"), "planner_used": sorted({d["planner"] for d in self.decisions}),
+            "llm_calls": self.llm_calls, "llm_error": self.llm_down,
             "findings_selected": len(self.findings), "findings_assessed": len(assessed),
             "not_evaluated": len(self.findings) - len(assessed), "vex_candidates": counts,
             "tool_calls": self.broker.calls, "denials": self.denials, "incidents": self.incidents,
